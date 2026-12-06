@@ -26,7 +26,7 @@ event-sourced applications. The proposals and shared contracts live in
 | [esdm-2-symfony](https://github.com/r-sw-eet/esdm-2-symfony)   | PHP               | Symfony                                    |
 | [esdm-2-python](https://github.com/r-sw-eet/esdm-2-python)     | Python            | Django                                     |
 | [esdm-2-opencqrs](https://github.com/r-sw-eet/esdm-2-opencqrs) | Java              | Spring Boot + OpenCQRS                     |
-| esdm-2-rust                                                    | Rust              | axum                                       |
+| [esdm-2-rust](https://github.com/r-sw-eet/esdm-2-rust)        | Rust              | axum                                       |
 | [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions) | —                 | ESDM family proposals and shared contracts |
 
 Version: v0.2.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green)
