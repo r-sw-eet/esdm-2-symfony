@@ -51,13 +51,14 @@ final class Mapping
     /**
      * @param array<string, array<string, mixed>> $mapping
      * @param list<string> $allowedFields
+     * @param array<string, string> $fieldTypes the event's fields by name, for the arithmetic gate
      * @return list<string> binding errors, prefixed with the key they came from
      */
-    public static function validate(array $mapping, array $allowedFields): array
+    public static function validate(array $mapping, array $allowedFields, array $fieldTypes = []): array
     {
         $errors = [];
         foreach ($mapping as $key => $value) {
-            foreach (Feel::validate($value, $allowedFields) as $error) {
+            foreach (Feel::validate($value, $allowedFields, $fieldTypes) as $error) {
                 $errors[] = $key . ': ' . $error;
             }
         }

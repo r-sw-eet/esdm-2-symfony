@@ -44,11 +44,27 @@ final class Feel
         return $errors;
     }
 
+    /**
+     * The arithmetic gates alone, for a site that binds its names itself (process manager state paths).
+     *
+     * @param array<string, mixed> $ast
+     * @param array<string, string> $fieldTypes by name, a path under its dotted name
+     * @return list<string>
+     */
+    public static function arithmeticErrors(array $ast, array $fieldTypes): array
+    {
+        $errors = [];
+        self::arithmetic($ast, $fieldTypes, $errors);
+
+        return $errors;
+    }
+
     private const ARITHMETIC = ['+', '-', '*', '/'];
 
     private const ARITY = [
         'today' => 0, 'now' => 0, 'date' => 1, 'duration' => 1,
         'starts with' => 2, 'ends with' => 2, 'contains' => 2, 'count' => 1, 'sum' => 1,
+        'list contains' => 2,
     ];
 
     /**
@@ -93,6 +109,16 @@ final class Feel
             foreach ($node['list'] as $item) {
                 self::arithmetic($item, $types, $errors);
             }
+        } elseif ($t === 'ctx') {
+            // a context's values are expressions too (set and emit entries, nested payloads)
+            foreach ($node['entries'] as $entry) {
+                self::arithmetic($entry, $types, $errors);
+            }
+        } elseif ($t === 'filter') {
+            self::arithmetic($node['target'], $types, $errors);
+            self::arithmetic($node['cond'], $types, $errors);
+        } elseif ($t === 'path') {
+            self::arithmetic($node['target'], $types, $errors);
         }
     }
 
@@ -103,10 +129,16 @@ final class Feel
      */
     private static function operand(array $node, array $types, array &$errors): void
     {
-        if (($node['t'] ?? '') === 'id') {
-            $type = $types[$node['name']] ?? null;
+        // a field is an identifier, or a path such as `state.returned` typed under its dotted name
+        $name = match ($node['t'] ?? '') {
+            'id' => (string) $node['name'],
+            'path' => ($node['target']['t'] ?? '') === 'id' ? $node['target']['name'] . '.' . $node['property'] : null,
+            default => null,
+        };
+        if ($name !== null) {
+            $type = $types[$name] ?? null;
             if ($type === 'string' || $type === 'boolean') {
-                $errors[] = sprintf('arithmetic on the %s field "%s"', $type, $node['name']);
+                $errors[] = sprintf('arithmetic on the %s field "%s"', $type, $name);
             }
         }
         if (($node['t'] ?? '') === 'str' || ($node['t'] ?? '') === 'bool') {
@@ -133,6 +165,8 @@ final class Feel
             'path' => '(((' . self::emit($node['target'], $idToPhp, $uses, $local) . ')['
                 . var_export($node['property'], true) . '] ?? null))',
             'quant' => self::quantified($node, $idToPhp, $uses, $local),
+            'filter' => self::filtered($node, $idToPhp, $uses, $local),
+            'ctx' => self::context($node, $idToPhp, $uses, $local),
             'str' => var_export($node['v'], true),
             'num' => var_export($node['v'], true),
             'bool' => $node['v'] ? 'true' : 'false',
@@ -146,12 +180,6 @@ final class Feel
         };
     }
 
-    /**
-     * PHP's loose equality makes `0 == null` and `'' == null` both true, so a FEEL comparison
-     * against the null literal must be identity - otherwise `amount = null` holds for a zero
-     * amount. Everything else keeps loose equality, which is what makes an int field and a float
-     * literal compare as FEEL expects.
-     */
     /**
      * @param array<string, mixed> $node
      * @param array{today: bool, now: bool} $uses
@@ -174,7 +202,41 @@ final class Feel
             return "date('Y-m-d', strtotime(" . $left . ') ' . $sign . ' ' . $right . ' * 86400)';
         }
 
-        return '(' . $left . ' ' . self::phpOperator($node['op'], self::comparesToNull($node)) . ' ' . $right . ')';
+        if ($node['op'] === '=' || $node['op'] === '!=') {
+            $same = self::sameValue($node['l'], $left, $node['r'], $right);
+
+            return $node['op'] === '=' ? $same : '(!' . $same . ')';
+        }
+
+        return '(' . $left . ' ' . $node['op'] . ' ' . $right . ')';
+    }
+
+    /**
+     * FEEL equality is by type: a number never equals `true` or a text. PHP's `==` says `1 == true`
+     * and `'1' == 1`, so only two numbers compare loosely (an int and a float of one value are equal).
+     *
+     * @param array<string, mixed> $l
+     * @param array<string, mixed> $r
+     */
+    private static function sameValue(array $l, string $left, array $r, string $right): string
+    {
+        $literal = static fn (array $n): ?string => in_array($n['t'] ?? null, ['null', 'bool', 'str', 'num'], true) ? $n['t'] : null;
+        $number = static fn (string $php): string => '(\\is_int(' . $php . ') || \\is_float(' . $php . '))';
+        $kinds = [$literal($l), $literal($r)];
+        if (in_array('null', $kinds, true) || in_array('bool', $kinds, true) || in_array('str', $kinds, true)) {
+            return '(' . $left . ' === ' . $right . ')';
+        }
+        if ($kinds === ['num', 'num']) {
+            return '(' . $left . ' == ' . $right . ')';
+        }
+        if ($kinds[1] === 'num') {
+            return '(' . $number($left) . ' && ' . $left . ' == ' . $right . ')';
+        }
+        if ($kinds[0] === 'num') {
+            return '(' . $number($right) . ' && ' . $left . ' == ' . $right . ')';
+        }
+
+        return '(' . $number($left) . ' && ' . $number($right) . ' ? ' . $left . ' == ' . $right . ' : ' . $left . ' === ' . $right . ')';
     }
 
     /**
@@ -213,6 +275,7 @@ final class Feel
             'duration' => (string) self::durationDays($node['args'][0]),
             'count' => 'count(' . $args[0] . ' ?? [])',
             'sum' => 'array_sum(' . $args[0] . ' ?? [])',
+            'list contains' => 'in_array(' . $args[1] . ', (array) (' . $args[0] . '), true)',
             'starts with' => 'str_starts_with((string) ' . $args[0] . ', (string) ' . $args[1] . ')',
             'ends with' => 'str_ends_with((string) ' . $args[0] . ', (string) ' . $args[1] . ')',
             default => 'str_contains((string) ' . $args[0] . ', (string) ' . $args[1] . ')',
@@ -234,19 +297,34 @@ final class Feel
             : 'array_reduce(' . $collection . ', static fn ($c, $i) => $c || (' . $callback . ')($i), false)';
     }
 
-    private static function phpOperator(string $op, bool $againstNull = false): string
+    /**
+     * A list filter keeps the items its condition holds for; a bare name in the condition is a
+     * property of the current item.
+     *
+     * @param array<string, mixed> $node
+     * @param array{today: bool, now: bool} $uses
+     */
+    private static function filtered(array $node, \Closure $idToPhp, array &$uses, ?string $local): string
     {
-        return match ($op) {
-            '=' => $againstNull ? '===' : '==',
-            '!=' => $againstNull ? '!==' : '!=',
-            default => $op,
-        };
+        $collection = self::emit($node['target'], $idToPhp, $uses, $local);
+        $item = static fn (string $name): string => '($__item[' . var_export($name, true) . '] ?? null)';
+        $condition = self::emit($node['cond'], $item, $uses, null);
+
+        return 'array_values(array_filter((array) (' . $collection . '), fn ($__item): bool => (bool) (' . $condition . ')))';
     }
 
-    /** @param array<string, mixed> $node */
-    private static function comparesToNull(array $node): bool
+    /**
+     * @param array<string, mixed> $node
+     * @param array{today: bool, now: bool} $uses
+     */
+    private static function context(array $node, \Closure $idToPhp, array &$uses, ?string $local): string
     {
-        return ($node['l']['t'] ?? null) === 'null' || ($node['r']['t'] ?? null) === 'null';
+        $parts = [];
+        foreach ($node['entries'] as $key => $value) {
+            $parts[] = var_export((string) $key, true) . ' => ' . self::emit($value, $idToPhp, $uses, $local);
+        }
+
+        return '[' . implode(', ', $parts) . ']';
     }
 
     /** @param array{today: bool, now: bool} $uses */
@@ -293,6 +371,15 @@ final class Feel
                 break;
             case 'path':
                 self::bind($node['target'], $allowed, $errors);
+                break;
+            case 'filter':
+                self::bind($node['target'], $allowed, $errors);
+                // the condition reads the current item, whose properties are not declared here
+                break;
+            case 'ctx':
+                foreach ($node['entries'] as $value) {
+                    self::bind($value, $allowed, $errors);
+                }
                 break;
             case 'quant':
                 self::bind($node['collection'], $allowed, $errors);

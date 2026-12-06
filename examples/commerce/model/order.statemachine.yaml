@@ -7,41 +7,30 @@ scope:
   aggregate: order
 initial: placed
 states:
-  -
-    name: placed
-  -
-    name: paid
-  -
-    name: approved
+  - name: placed
+  - name: paid
+  - name: approved
     final: true
-  -
-    name: cancelled
+  - name: cancelled
     final: true
 transitions:
-  -
-    'on': order-placed
+  - 'on': order-placed
     to: placed
-  -
-    'on': order-paid
+  - 'on': order-paid
     to: paid
-  -
-    'on': order-approved
+  - 'on': order-approved
     to: approved
-  -
-    'on': order-cancelled
+  - 'on': order-cancelled
     to: cancelled
 admits:
-  -
-    command: pay-order
+  - command: pay-order
     from:
       - placed
-  -
-    command: approve-order
+  - command: approve-order
     from:
       - paid
-    when: 'paidAmount >= total'
-  -
-    command: cancel-order
+    when: paidAmount >= total
+  - command: cancel-order
     from:
       - placed
       - paid

@@ -1,0 +1,7 @@
+# How esdmgen should generate this app (model copied from esdm-extensions/examples/0007-dynamic-consistency-boundary).
+target: symfony-patchlevel-postgres
+model: model
+out: generated
+options:
+  namespace: App
+  appName: users

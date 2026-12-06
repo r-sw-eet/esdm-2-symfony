@@ -24,7 +24,7 @@ enum Lifecycle: string
         $verb = preg_split('/[-_]/', $name)[0] ?? '';
 
         return match (true) {
-            in_array($verb, ['add', 'create', 'register', 'open', 'start', 'new', 'init', 'submit', 'draft', 'place', 'raise', 'issue', 'request'], true) => self::Create,
+            in_array($verb, ['add', 'create', 'register', 'open', 'start', 'new', 'init', 'submit', 'draft', 'place', 'raise', 'issue', 'request', 'list'], true) => self::Create,
             in_array($verb, ['delete', 'remove', 'archive', 'close', 'cancel', 'discard', 'withdraw'], true) => self::Delete,
             default => self::Mutate,
         };

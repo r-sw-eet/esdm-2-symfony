@@ -47,6 +47,6 @@ final class Field
 
     public function withIdentity(bool $isIdentity): self
     {
-        return new self($this->name, $this->jsonType, $this->required, $this->default, $this->hasDefault, $isIdentity);
+        return new self($this->name, $this->jsonType, $this->required, $this->default, $this->hasDefault, $isIdentity, $this->nested, $this->element);
     }
 }

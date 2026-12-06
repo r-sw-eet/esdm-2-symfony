@@ -28,12 +28,13 @@ export ESDM_BIN="${ESDM_BIN:-$PWD/tools/esdm}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-shopt -s nullglob
-apps=(examples/*/)
-if [ ${#apps[@]} -eq 0 ]; then
-    echo "No example apps found under examples/ — nothing to generate." >&2
-    exit 1
-fi
+# The family example set: the same 11 apps every ESDM generator emits on both of its targets.
+FAMILY=(commerce directory external-systems factory library manufacturing orders search todo trials users)
+apps=()
+for app in "${FAMILY[@]}"; do
+    [ -f "examples/$app/esdmgen.yaml" ] || { echo "$app: examples/$app/esdmgen.yaml missing" >&2; exit 1; }
+    apps+=("examples/$app/")
+done
 
 # Every app is generated with its esdmgen.yaml default target (slug `symfony`)
 # plus every additional registry target, keyed here by output slug.

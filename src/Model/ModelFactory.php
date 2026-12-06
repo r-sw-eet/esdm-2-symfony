@@ -176,6 +176,9 @@ final class ModelFactory
                 paradigm: isset($document['paradigm']) ? (string) $document['paradigm'] : null,
                 columns: Schema::fromArray($document['schema'] ?? []),
                 projections: $projections,
+                annotations: $this->annotations($document),
+                requiredColumns: array_map('strval', (array) ($document['schema']['required'] ?? [])),
+                rawColumns: (array) ($document['schema']['properties'] ?? []),
             );
         }
 
@@ -183,12 +186,24 @@ final class ModelFactory
         foreach ($byKind['query'] ?? [] as $document) {
             $scope = $document['scope'] ?? [];
             $contextName = (string) ($scope['boundedContext'] ?? 'default');
+            $constraints = [];
+            foreach ((array) ($document['constraints'] ?? []) as $i => $constraint) {
+                if (is_array($constraint) && isset($constraint['rule'])) {
+                    $constraints[] = ['name' => (string) ($constraint['name'] ?? 'constraint-' . $i), 'rule' => (string) $constraint['rule']];
+                }
+            }
             $context($contextName)->queries[] = new Query(
                 name: (string) $document['name'],
                 domain: $domainName,
                 boundedContext: $contextName,
                 readModel: (string) ($document['readModel'] ?? ''),
                 parameters: Schema::fromArray($document['parameters'] ?? []),
+                constraints: $constraints,
+                annotations: $this->annotations($document),
+                // 0008 §1: the result's shape says whether many rows may match
+                listResult: ($document['result']['type'] ?? 'array') === 'array',
+                rawParameters: (array) ($document['parameters'] ?? []),
+                paradigm: isset($document['paradigm']) ? (string) $document['paradigm'] : null,
             );
         }
 
@@ -197,7 +212,111 @@ final class ModelFactory
             array_values($contexts),
             $this->parseFeatures($byKind['feature'] ?? [], $domainName),
             $this->parsePolicies($byKind['policy'] ?? [], $domainName),
+            $this->parseBoundaries($byKind['dynamic-consistency-boundary'] ?? []),
+            $this->parseProcessManagers($byKind['process-manager'] ?? []),
+            ['catalog' => $this->parseExternalSystems($byKind['external-system'] ?? []), 'handlers' => $this->parseEventHandlers($byKind['event-handler'] ?? [])],
         );
+    }
+
+    /**
+     * @param list<array<string, mixed>> $documents
+     * @return list<Boundary>
+     */
+    private function parseBoundaries(array $documents): array
+    {
+        $out = [];
+        foreach ($documents as $document) {
+            $keys = [];
+            foreach ((array) ($document['identifiedBy'] ?? []) as $key) {
+                $keys[] = [
+                    'name' => (string) ($key['name'] ?? ''),
+                    'source' => (string) ($key['source'] ?? 'command-payload'),
+                    'field' => isset($key['field']) ? (string) $key['field'] : null,
+                    'value' => $key['value'] ?? null,
+                ];
+            }
+            $consults = [];
+            foreach ((array) ($document['consults'] ?? []) as $consult) {
+                $consults[] = [
+                    'aggregate' => (string) ($consult['aggregate'] ?? ''),
+                    'event' => (string) ($consult['event'] ?? ''),
+                    'criteria' => (string) ($consult['criteria'] ?? ''),
+                ];
+            }
+            $invariants = [];
+            foreach ((array) ($document['invariants'] ?? []) as $i => $invariant) {
+                $invariants[] = ['name' => (string) ($invariant['name'] ?? 'invariant-' . $i), 'rule' => (string) ($invariant['rule'] ?? '')];
+            }
+            $out[] = new Boundary(
+                name: (string) $document['name'],
+                boundedContext: (string) ($document['scope']['boundedContext'] ?? 'default'),
+                keys: $keys,
+                consults: $consults,
+                invariants: $invariants,
+                feel: $this->annotation($document, 'esdm-extensions.io/lang') === 'feel',
+            );
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $documents
+     * @return list<ProcessManager>
+     */
+    private function parseProcessManagers(array $documents): array
+    {
+        $out = [];
+        foreach ($documents as $document) {
+            $out[] = ProcessManager::fromDocument($document, $this->annotation($document, 'esdm-extensions.io/lang') === 'feel');
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $documents
+     * @return array<string, array{direction: string, capabilities: list<string>}>
+     */
+    private function parseExternalSystems(array $documents): array
+    {
+        $out = [];
+        foreach ($documents as $document) {
+            $out[(string) $document['name']] = [
+                'direction' => (string) ($document['direction'] ?? 'outbound'),
+                'capabilities' => array_map('strval', (array) ($document['capabilities'] ?? [])),
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $documents
+     * @return list<array{name: string, delivery: string, handles: list<array{boundedContext: string, aggregate: string, event: string}>, calls: list<array{system: string, rule: string}>}>
+     */
+    private function parseEventHandlers(array $documents): array
+    {
+        $out = [];
+        foreach ($documents as $document) {
+            $handles = [];
+            foreach ((array) ($document['handles'] ?? []) as $handle) {
+                $handles[] = [
+                    'boundedContext' => (string) ($handle['boundedContext'] ?? 'default'),
+                    'aggregate' => (string) ($handle['aggregate'] ?? ''),
+                    'event' => (string) ($handle['event'] ?? ''),
+                ];
+            }
+            $calls = [];
+            foreach ((array) ($document['sideEffects'] ?? []) as $effect) {
+                if (($effect['type'] ?? '') === 'external-call') {
+                    $calls[] = ['system' => (string) ($effect['externalSystem'] ?? ''), 'rule' => (string) ($effect['rule'] ?? '')];
+                }
+            }
+            $out[] = ['name' => (string) $document['name'], 'delivery' => (string) ($document['deliveryGuarantee'] ?? 'at-most-once'), 'handles' => $handles, 'calls' => $calls];
+        }
+
+        return $out;
     }
 
     /**
@@ -304,6 +423,20 @@ final class ModelFactory
         );
 
         return new Schema($fields);
+    }
+
+    /**
+     * @param array<string, mixed> $document
+     * @return array<string, string>
+     */
+    private function annotations(array $document): array
+    {
+        $out = [];
+        foreach ((array) ($document['metadata']['annotations'] ?? []) as $key => $value) {
+            $out[(string) $key] = is_scalar($value) ? (string) $value : '';
+        }
+
+        return $out;
     }
 
     /** @param array<string, mixed> $document */

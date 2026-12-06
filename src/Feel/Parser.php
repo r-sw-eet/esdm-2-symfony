@@ -209,7 +209,15 @@ final class Parser
     private function parsePostfix(): array
     {
         $node = $this->parsePrimary();
-        while ($this->at('.')) {
+        while ($this->at('.') || $this->at('[')) {
+            if ($this->at('[')) {
+                // `events[type = "removed"]`: inside the brackets a bare name is a property of the item
+                $this->advance();
+                $condition = $this->parseOr();
+                $this->eat(']');
+                $node = ['t' => 'filter', 'target' => $node, 'cond' => $condition];
+                continue;
+            }
             $this->advance();
             $property = $this->peek()['value'];
             $this->advance();
@@ -217,6 +225,41 @@ final class Parser
         }
 
         return $node;
+    }
+
+    /**
+     * `{ set: { paid: event.paid }, "move-to-free-plan": { id: state.id } }`: keys are names or
+     * string literals, in author order.
+     *
+     * @return array<string, mixed>
+     */
+    private function parseContext(): array
+    {
+        $this->eat('{');
+        $entries = [];
+        while (!$this->at('}')) {
+            $token = $this->peek();
+            if ($token['type'] === 'str') {
+                $key = substr($token['value'], 1, -1);
+            } elseif ($token['type'] === 'name') {
+                $key = $token['value'];
+            } else {
+                throw new FeelException(sprintf('Expected a context key, got "%s"', $token['value']));
+            }
+            $this->advance();
+            $this->eat(':');
+            if (array_key_exists($key, $entries)) {
+                throw new FeelException(sprintf('Context assigns "%s" twice', $key));
+            }
+            $entries[$key] = $this->parseOr();
+            if (!$this->at(',')) {
+                break;
+            }
+            $this->advance();
+        }
+        $this->eat('}');
+
+        return ['t' => 'ctx', 'entries' => $entries];
     }
 
     /** Returns the function name if this token (plus maybe the next) starts a supported call. */
@@ -228,6 +271,13 @@ final class Parser
             && ($this->tokens[$this->i + 2]['value'] ?? '') === '('
         ) {
             return $lower . ' with';
+        }
+        if (
+            $lower === 'list'
+            && strtolower($this->tokens[$this->i + 1]['value'] ?? '') === 'contains'
+            && ($this->tokens[$this->i + 2]['value'] ?? '') === '('
+        ) {
+            return 'list contains';
         }
         if (in_array($lower, self::FUNCTIONS, true) && ($this->tokens[$this->i + 1]['value'] ?? '') === '(') {
             return $lower;
@@ -317,6 +367,10 @@ final class Parser
             }
 
             return ['t' => 'neg', 'e' => $this->parsePrimary()];
+        }
+
+        if ($this->at('{')) {
+            return $this->parseContext();
         }
 
         if ($this->at('(')) {

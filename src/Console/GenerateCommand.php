@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace Esdm\Generator\Console;
 
 use Esdm\Generator\Adapter\AdapterRegistry;
+use Esdm\Generator\Adapter\Common\QuerySpecException;
+use Esdm\Generator\Adapter\Common\WiringLoader;
 use Esdm\Generator\Feel\Feel;
 use Esdm\Generator\Feel\Mapping;
 use Esdm\Generator\Feel\FeelException;
 use Esdm\Generator\Lint\EsdmLinter;
+use Esdm\Generator\Lint\StateMachineRules;
 use Esdm\Generator\Lint\LintResult;
 use Esdm\Generator\Model\DocumentLoader;
 use Esdm\Generator\Model\Model;
@@ -36,7 +39,8 @@ final class GenerateCommand extends Command
             ->addOption('target', 't', InputOption::VALUE_REQUIRED, 'Override target adapter')
             ->addOption('model', 'm', InputOption::VALUE_REQUIRED, 'Override model directory')
             ->addOption('out', 'o', InputOption::VALUE_REQUIRED, 'Override output directory')
-            ->addOption('skip-lint', null, InputOption::VALUE_NONE, 'Skip the esdm lint gate (not recommended)')
+            ->addOption('wiring', 'w', InputOption::VALUE_REQUIRED, 'External-systems wiring directory (proposal 0010)')
+            ->addOption('skip-lint', null, InputOption::VALUE_NONE, 'Skip the external esdm lint (the generator\'s own gates still run)')
             ->addOption('strict', null, InputOption::VALUE_NONE, 'Treat lint warnings as errors');
     }
 
@@ -63,6 +67,7 @@ final class GenerateCommand extends Command
         }
 
         $strict = (bool) ($input->getOption('strict') || ($config['lint']['strict'] ?? false));
+        // --skip-lint skips the external esdm lint only; the generator's own gates always run
         if (!$input->getOption('skip-lint') && !$this->lint($io, $modelDir, $strict)) {
             return Command::FAILURE;
         }
@@ -72,11 +77,15 @@ final class GenerateCommand extends Command
         $documents = (new DocumentLoader())->loadDirectory($modelDir);
         $model = (new ModelFactory())->create($documents);
 
-        if (!$input->getOption('skip-lint') && !$this->validateFeel($io, $model)) {
+        if (!$this->validateStateMachines($io, $model, $strict)) {
             return Command::FAILURE;
         }
 
-        if (!$input->getOption('skip-lint') && !$this->validateReactionMappings($io, $model)) {
+        if (!$this->validateFeel($io, $model)) {
+            return Command::FAILURE;
+        }
+
+        if (!$this->validateReactionMappings($io, $model)) {
             return Command::FAILURE;
         }
 
@@ -88,13 +97,38 @@ final class GenerateCommand extends Command
         // Embed the app's BPMN (if any) so the console's Author tab can load it.
         $options['bpmnSource'] = $this->readBpmnSource($appDir);
 
-        $project = $adapter->generate($model, $options);
+        $wiringDir = $input->getOption('wiring') ?? $config['wiring'] ?? null;
+        $wiringDir = $wiringDir !== null
+            ? $this->resolve($appDir, (string) $wiringDir)
+            : $this->firstDirectory([$appDir . '/external-systems', dirname($modelDir) . '/external-systems', $modelDir . '/external-systems']);
+        $options['wiring'] = $wiringDir !== null ? WiringLoader::load($wiringDir) : ['outbound' => [], 'inbound' => []];
+
+        try {
+            $project = $adapter->generate($model, $options);
+        } catch (QuerySpecException $e) {
+            // a rule of an extension proposal (0006 to 0010) the model breaks
+            $io->error($e->getMessage());
+
+            return Command::FAILURE;
+        }
         $project->writeTo($outDir);
 
         $io->listing(array_keys($project->files()));
         $io->success(sprintf('Wrote %d files to %s', count($project->files()), $outDir));
 
         return Command::SUCCESS;
+    }
+
+    /** @param list<string> $candidates */
+    private function firstDirectory(array $candidates): ?string
+    {
+        foreach ($candidates as $candidate) {
+            if (is_dir($candidate)) {
+                return $candidate;
+            }
+        }
+
+        return null;
     }
 
     /** The first BPMN file under the app's `authoring/` directory, if present. */
@@ -173,6 +207,33 @@ final class GenerateCommand extends Command
      * expression and bind its identifiers to real aggregate fields. Runs after
      * parse and before generation, complementing the structural `esdm lint`.
      */
+    /**
+     * The 0001 rule set over each resolved state machine, beside the reference checks the factory already
+     * implied. Warnings are printed, and fail the gate under --strict.
+     */
+    private function validateStateMachines(SymfonyStyle $io, Model $model, bool $strict): bool
+    {
+        $errors = [];
+        foreach ($model->aggregates() as $aggregate) {
+            if ($aggregate->stateMachine === null) {
+                continue;
+            }
+            foreach (StateMachineRules::errors($aggregate, $aggregate->stateMachine) as $finding) {
+                if (str_starts_with($finding, '0001 warning ') && !$strict) {
+                    $io->writeln('  warning ' . substr($finding, strlen('0001 warning ')));
+                } else {
+                    $errors[] = (string) preg_replace('/^0001 (error|warning) /', '', $finding);
+                }
+            }
+        }
+        if ($errors === []) {
+            return true;
+        }
+        $io->error(array_merge(['State machine rules (0001) failed:'], $errors));
+
+        return false;
+    }
+
     private function validateFeel(SymfonyStyle $io, Model $model): bool
     {
         $errors = [];
@@ -276,10 +337,13 @@ final class GenerateCommand extends Command
                 }
             }
             $bindable = [];
+            $fieldTypes = [];
             foreach ($event->data as $field) {
                 $bindable[] = $field->name;
+                $fieldTypes[$field->name] = $field->jsonType;
             }
-            foreach (Mapping::validate($mapping, $bindable) as $error) {
+            // a mapping value is typed by the event's fields: arithmetic on a string or boolean one aborts
+            foreach (Mapping::validate($mapping, $bindable, $fieldTypes) as $error) {
                 $errors[] = $policy->name . ': ' . $error;
             }
         }

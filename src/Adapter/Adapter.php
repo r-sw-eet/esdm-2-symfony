@@ -8,7 +8,7 @@ use Esdm\Generator\Model\Model;
 
 /**
  * A generation target: one framework + database + event-sourcing library combo
- * (e.g. symfony-patchlevel-postgres). Adapters are the *only* place that knows
+ * (e.g. symfony-postgres). Adapters are the *only* place that knows
  * about a concrete stack; everything upstream is framework-agnostic.
  */
 interface Adapter

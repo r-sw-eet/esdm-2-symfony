@@ -5,18 +5,22 @@ declare(strict_types=1);
 namespace Esdm\Generator\Adapter;
 
 use Esdm\Generator\Adapter\SymfonyEventSourcingDb\SymfonyEventSourcingDbAdapter;
-use Esdm\Generator\Adapter\SymfonyPatchlevelPostgres\SymfonyPatchlevelPostgresAdapter;
+use Esdm\Generator\Adapter\SymfonyPostgres\SymfonyPostgresAdapter;
 
 final class AdapterRegistry
 {
     /** @var array<string, Adapter> */
     private array $adapters = [];
 
+    /** @var array<string, string> a former target name => the name it goes by now */
+    private array $aliases = [];
+
     public static function withDefaults(): self
     {
         $registry = new self();
-        $registry->register(new SymfonyPatchlevelPostgresAdapter());
+        $registry->register(new SymfonyPostgresAdapter());
         $registry->register(new SymfonyEventSourcingDbAdapter());
+        $registry->alias(SymfonyPostgresAdapter::FORMER_NAME, 'symfony-postgres');
 
         return $registry;
     }
@@ -26,9 +30,14 @@ final class AdapterRegistry
         $this->adapters[$adapter->name()] = $adapter;
     }
 
+    public function alias(string $former, string $name): void
+    {
+        $this->aliases[$former] = $name;
+    }
+
     public function get(string $name): Adapter
     {
-        return $this->adapters[$name]
+        return $this->adapters[$this->aliases[$name] ?? $name]
             ?? throw new \RuntimeException(sprintf(
                 'Unknown target "%s". Available: %s.',
                 $name,
