@@ -111,7 +111,9 @@ final class SymfonyEventSourcingDbAdapterTest extends TestCase
             'src/Tasks/ReadModel/TaskListFinder.php',
             'src/Tasks/Api/TasksController.php',
             'src/Shared/EventStore/EventStore.php',
-            'src/Shared/EventStore/EsdbClientFactory.php',
+            'src/Shared/EventStore/StoreConnection.php',
+            'src/Shared/EventStore/EventStream.php',
+            'modules.json',
             'src/Shared/Console/ObserveCommand.php',
             'src/Shared/ConcurrencyViolation.php',
             'src/Dev/DevController.php',
@@ -135,14 +137,17 @@ final class SymfonyEventSourcingDbAdapterTest extends TestCase
 
         // subject scheme /<aggregate>/<id> and the { payload, nimbusMeta } envelope
         self::assertStringContainsString("private const SUBJECT_ROOT = '/task';", $files['src/Tasks/Application/TaskService.php']);
-        self::assertStringContainsString("'nimbusMeta' => ['correlationid' => \$correlationId],", $files['src/Shared/EventStore/EventStore.php']);
+        // what a policy or process manager sent carries its cause beside the correlation, under the name the nimbus targets use
+        self::assertStringContainsString("'nimbusMeta' => ['correlationid' => \$correlationId] + (\$causation === null ? [] : ['causationid' => \$causation]),", $files['src/Shared/EventStore/EventStore.php']);
         // CloudEvents type domain.aggregate.event-name
         self::assertStringContainsString("public const TASK_ADDED = 'todo.task.task-added';", $files['src/Tasks/Domain/Event/TaskEvents.php']);
         // create/mutate write preconditions
         self::assertStringContainsString('new IsSubjectPristine($subject)', $files['src/Shared/EventStore/EventStore.php']);
         self::assertStringContainsString('new IsSubjectPopulated($subject)', $files['src/Shared/EventStore/EventStore.php']);
-        self::assertStringContainsString('EventStore::PRISTINE', $files['src/Tasks/Application/TaskService.php']);
-        self::assertStringContainsString('EventStore::POPULATED', $files['src/Tasks/Application/TaskService.php']);
+        self::assertStringContainsString('$this->write->create(self::subject($id)', $files['src/Tasks/Application/TaskService.php']);
+        self::assertStringContainsString('$this->write->mutate(', $files['src/Tasks/Application/TaskService.php']);
+        self::assertStringContainsString('EventStore::PRISTINE', $files['src/Shared/EventStore/Write.php']);
+        self::assertStringContainsString('EventStore::POPULATED', $files['src/Shared/EventStore/Write.php']);
     }
 
     public function testDeciderGuardsIllegalTransitionsWhileCreatesAreUnguarded(): void
@@ -150,8 +155,8 @@ final class SymfonyEventSourcingDbAdapterTest extends TestCase
         $files = self::generate();
         $task = $files['src/Tasks/Domain/Task.php'];
 
-        self::assertStringContainsString("if (!in_array(\$state->status, ['open'], true)) {", $task);
-        self::assertStringContainsString("throw new IllegalTransition('delete-task', (\$state->status ?? '') === '' ? 'undefined' : (string) \$state->status);", $task);
+        self::assertStringContainsString("self::admit('delete-task', \$state->status, ['open']);", $task);
+        self::assertStringContainsString("throw new IllegalTransition(\$command, (\$status ?? '') === '' ? 'undefined' : \$status);", $task);
         // only the guarded transition throws; the create path carries no guard
         self::assertSame(1, substr_count($task, 'throw new IllegalTransition'));
         self::assertArrayHasKey('src/Shared/IllegalTransition.php', $files);
@@ -160,15 +165,15 @@ final class SymfonyEventSourcingDbAdapterTest extends TestCase
         self::assertStringContainsString("\$this->status = 'deleted';", $files['src/Tasks/Domain/TaskState.php']);
     }
 
-    public function testProjectorTracksRevisionAndFinderStripsBookkeeping(): void
+    public function testProjectorTracksThePositionAndFinderStripsBookkeeping(): void
     {
         $files = self::generate();
 
-        self::assertStringContainsString("'revision' => (int) \$event->id,", $files['src/Tasks/ReadModel/TaskListProjector.php']);
+        self::assertStringContainsString('$this->upsert($doc, (int) $event->id);', $files['src/Tasks/ReadModel/TaskListProjector.php']);
         self::assertStringContainsString("private const COLLECTION = 'rm_task_list';", $files['src/Tasks/ReadModel/TaskListProjector.php']);
-        self::assertStringContainsString('public function lowerBound(): ?int', $files['src/Tasks/ReadModel/TaskListProjector.php']);
-        // the finder rebuilds rows from known columns only - no _id, no revision
-        self::assertStringNotContainsString("'revision' =>", $files['src/Tasks/ReadModel/TaskListFinder.php']);
+        self::assertStringContainsString('public function lastPosition(): ?int', $files['src/Tasks/ReadModel/TaskListProjector.php']);
+        // the finder rebuilds rows from known columns only - no _id, no _position
+        self::assertStringNotContainsString("'_position' =>", $files['src/Tasks/ReadModel/TaskListFinder.php']);
         self::assertStringNotContainsString("'_id' =>", $files['src/Tasks/ReadModel/TaskListFinder.php']);
     }
 }

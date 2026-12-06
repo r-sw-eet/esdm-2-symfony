@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Esdm\Generator\Tests\Adapter;
 
 use Esdm\Generator\Adapter\SymfonyEventSourcingDb\SymfonyEventSourcingDbAdapter;
-use Esdm\Generator\Adapter\SymfonyPatchlevelPostgres\SymfonyPatchlevelPostgresAdapter;
+use Esdm\Generator\Adapter\SymfonyPostgres\SymfonyPostgresAdapter;
 use Esdm\Generator\Model\DocumentLoader;
 use Esdm\Generator\Model\ModelFactory;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -27,7 +27,7 @@ final class ReactionMappingTest extends TestCase
     /** @return iterable<string, array{object}> */
     public static function adapters(): iterable
     {
-        yield 'patchlevel' => [new SymfonyPatchlevelPostgresAdapter()];
+        yield 'postgres' => [new SymfonyPostgresAdapter()];
         yield 'eventsourcingdb' => [new SymfonyEventSourcingDbAdapter()];
     }
 

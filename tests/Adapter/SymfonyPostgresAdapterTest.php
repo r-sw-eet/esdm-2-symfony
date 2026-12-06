@@ -4,14 +4,17 @@ declare(strict_types=1);
 
 namespace Esdm\Generator\Tests\Adapter;
 
-use Esdm\Generator\Adapter\SymfonyPatchlevelPostgres\SymfonyPatchlevelPostgresAdapter;
+use Esdm\Generator\Adapter\AdapterRegistry;
+use Esdm\Generator\Adapter\SymfonyEventSourcingDb\SymfonyEventSourcingDbAdapter;
+use Esdm\Generator\Adapter\SymfonyPostgres\SymfonyPostgresAdapter;
 use Esdm\Generator\Model\ModelFactory;
 use PHPUnit\Framework\TestCase;
 
-final class SymfonyPatchlevelPostgresAdapterTest extends TestCase
+/** The PostgreSQL target: the shared emitter over the PostgreSQL seam, no framework above the store. */
+final class SymfonyPostgresAdapterTest extends TestCase
 {
     /** @return array<string, string> path => contents */
-    private static function generate(): array
+    private static function generate(bool $esdb = false): array
     {
         $documents = [
             ['kind' => 'domain', 'name' => 'todo'],
@@ -91,7 +94,7 @@ final class SymfonyPatchlevelPostgresAdapterTest extends TestCase
 
         $model = (new ModelFactory())->create($documents);
 
-        return (new SymfonyPatchlevelPostgresAdapter())
+        return ($esdb ? new SymfonyEventSourcingDbAdapter() : new SymfonyPostgresAdapter())
             ->generate($model, ['namespace' => 'App', 'appName' => 'todo'])
             ->files();
     }
@@ -102,21 +105,24 @@ final class SymfonyPatchlevelPostgresAdapterTest extends TestCase
 
         $expected = [
             'src/Tasks/Domain/Task.php',
-            'src/Tasks/Domain/Event/TaskAdded.php',
-            'src/Tasks/Domain/Event/TaskDeleted.php',
+            'src/Tasks/Domain/TaskState.php',
             'src/Tasks/Domain/Command/AddTask.php',
             'src/Tasks/Domain/Command/DeleteTask.php',
             'src/Tasks/Application/TaskService.php',
             'src/Tasks/ReadModel/TaskListProjector.php',
             'src/Tasks/ReadModel/TaskListFinder.php',
             'src/Tasks/Api/TasksController.php',
+            'src/Shared/EventStore/EventStore.php',
+            'src/Shared/EventStore/EventStream.php',
+            'src/Shared/EventStore/StoreConnection.php',
             'src/Dev/DevController.php',
-            'src/Dev/catalog.json',
-            'src/Dev/source.bpmn',
             'src/Kernel.php',
             'config/services.yaml',
             'composer.json',
             'compose.yaml',
+            'modules.json',
+            'bin/role',
+            'bin/ops',
             'Dockerfile',
             'README.md',
         ];
@@ -125,26 +131,45 @@ final class SymfonyPatchlevelPostgresAdapterTest extends TestCase
         }
     }
 
-    public function testAggregateRootTracksStateAndTheMachineStatus(): void
+    public function testTheDomainAndItsServiceAreTheOnesTheEventSourcingDbTargetEmits(): void
+    {
+        $postgres = self::generate();
+        $esdb = self::generate(true);
+
+        // one emitter above the store seam (1001 section 3): only the store module differs
+        foreach (['src/Tasks/Domain/Task.php', 'src/Tasks/Domain/TaskState.php', 'src/Tasks/Application/TaskService.php', 'src/Tasks/ReadModel/TaskListProjector.php'] as $path) {
+            self::assertSame($esdb[$path], $postgres[$path], $path);
+        }
+        self::assertNotSame($esdb['src/Shared/EventStore/EventStore.php'], $postgres['src/Shared/EventStore/EventStore.php']);
+    }
+
+    public function testThePostgresStoreIsTheOneEventTableWithItsLockAndChannel(): void
+    {
+        $files = self::generate();
+        $store = $files['src/Shared/EventStore/EventStore.php'];
+
+        self::assertStringContainsString('CREATE TABLE IF NOT EXISTS eventstore', $store);
+        self::assertStringContainsString('APPEND_LOCK = 4711;', $store);
+        // both roles create the schema at boot under a lock of its own, apart from the appends
+        self::assertStringContainsString('SCHEMA_LOCK = 4712;', $store);
+        self::assertStringContainsString("pg_advisory_xact_lock(' . self::SCHEMA_LOCK . ')", $store);
+        self::assertStringContainsString("CHANNEL = 'eventstore';", $store);
+        foreach ($files as $path => $contents) {
+            self::assertStringNotContainsStringIgnoringCase('patchlevel\\', $contents, $path);
+        }
+        self::assertStringNotContainsString('patchlevel', $files['composer.json']);
+    }
+
+    public function testTheGuardedTransitionIsThePureDecidersCheck(): void
     {
         $task = self::generate()['src/Tasks/Domain/Task.php'];
 
-        self::assertStringContainsString('private string $status;', $task);
-        // the final state is applied when its transition event is replayed
-        self::assertStringContainsString("\$this->status = 'deleted';", $task);
-        // the create factory seeds the aggregate without a guard
-        self::assertStringContainsString('public static function addTask(', $task);
+        self::assertStringContainsString("self::admit('delete-task', \$state->status, ['open']);", $task);
+        self::assertSame(1, substr_count($task, 'throw new IllegalTransition'));
     }
 
-    public function testGuardedTransitionRejectsIllegalTransitionsWhileCreatesAreUnguarded(): void
+    public function testTheFormerTargetNameStillGeneratesThisTarget(): void
     {
-        $files = self::generate();
-        $task = $files['src/Tasks/Domain/Task.php'];
-
-        self::assertStringContainsString("if (!in_array(\$this->status, ['open'], true)) {", $task);
-        self::assertStringContainsString("throw new IllegalTransition('delete-task', \$this->status);", $task);
-        // only the guarded transition throws; the create path carries no guard
-        self::assertSame(1, substr_count($task, 'throw new IllegalTransition'));
-        self::assertArrayHasKey('src/Shared/IllegalTransition.php', $files);
+        self::assertInstanceOf(SymfonyPostgresAdapter::class, AdapterRegistry::withDefaults()->get('symfony-patchlevel-postgres'));
     }
 }

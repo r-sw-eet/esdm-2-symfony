@@ -17,7 +17,7 @@ final class FeelTest extends TestCase
             't' => 'bin',
             'op' => '>=',
             'l' => ['t' => 'id', 'name' => 'validUntil'],
-            'r' => ['t' => 'call', 'fn' => 'today'],
+            'r' => ['t' => 'call', 'fn' => 'today', 'args' => []],
         ], Feel::parse('validUntil >= today()'));
     }
 
@@ -75,10 +75,10 @@ final class FeelTest extends TestCase
         self::assertTrue($validUntil['usesToday']);
 
         $membership = Feel::compile(Feel::parse('status in ["sent"] or total != 0'), $idToPhp);
-        self::assertSame("(in_array(\$status, ['sent'], true) || (\$total != 0))", $membership['php']);
+        self::assertSame("(in_array(\$status, ['sent'], true) || (!((\\is_int(\$total) || \\is_float(\$total)) && \$total == 0)))", $membership['php']);
 
         $paid = Feel::compile(Feel::parse('paid = true'), $idToPhp);
-        self::assertSame('($paid == true)', $paid['php']);
+        self::assertSame('($paid === true)', $paid['php']);
     }
 
     public function testNullIsALiteralAndNotAFieldName(): void
@@ -184,5 +184,40 @@ final class FeelTest extends TestCase
             ['unknown field "u"'],
             Feel::validate(Feel::parse('some t in tags satisfies u = 1'), ['tags']),
         );
+    }
+
+    /** Catches equality that follows PHP's loose `==`: FEEL compares by type, so a number 1 is never `true`. */
+    #[DataProvider('typedEqualities')]
+    public function testEqualityComparesByTypeAsFeelDoes(string $expression, mixed $x, mixed $y, bool $expected): void
+    {
+        $php = Feel::compile(Feel::parse($expression), static fn (string $n): string => '($v[' . var_export($n, true) . '] ?? null)')['php'];
+        $holds = eval('return static fn (array $v): bool => (bool) (' . $php . ');');
+
+        self::assertSame($expected, $holds(['x' => $x, 'y' => $y]), $expression . ' with x = ' . var_export($x, true) . ', y = ' . var_export($y, true) . ': ' . $php);
+    }
+
+    /** @return iterable<string, array{string, mixed, mixed, bool}> */
+    public static function typedEqualities(): iterable
+    {
+        yield '1 = true' => ['x = true', 1, null, false];
+        yield '"yes" = true' => ['x = true', 'yes', null, false];
+        yield 'true = true' => ['x = true', true, null, true];
+        yield '1 != true' => ['x != true', 1, null, true];
+        yield '0 = false' => ['x = false', 0, null, false];
+        yield 'empty text = false' => ['x = false', '', null, false];
+        yield 'false = false' => ['x = false', false, null, true];
+        yield '0 = null' => ['x = null', 0, null, false];
+        yield 'null = null' => ['x = null', null, null, true];
+        yield 'true = 1' => ['x = 1', true, null, false];
+        yield 'text 1 = 1' => ['x = 1', '1', null, false];
+        yield '1.0 = 1' => ['x = 1', 1.0, null, true];
+        yield '1 = 1' => ['x = 1', 1, null, true];
+        yield 'text 1 != 1' => ['x != 1', '1', null, true];
+        yield '1 = text 1' => ['x = "1"', 1, null, false];
+        yield 'text = text' => ['x = "1"', '1', null, true];
+        yield 'null = empty text' => ['x = ""', null, null, false];
+        yield 'field 1 = field true' => ['x = y', 1, true, false];
+        yield 'field 2 = field 2.0' => ['x = y', 2, 2.0, true];
+        yield 'field text 2 != field 2' => ['x != y', '2', 2, true];
     }
 }

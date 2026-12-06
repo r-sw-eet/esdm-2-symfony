@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Esdm\Generator\Tests\Adapter;
 
 use Esdm\Generator\Adapter\SymfonyEventSourcingDb\SymfonyEventSourcingDbAdapter;
-use Esdm\Generator\Adapter\SymfonyPatchlevelPostgres\SymfonyPatchlevelPostgresAdapter;
+use Esdm\Generator\Adapter\SymfonyPostgres\SymfonyPostgresAdapter;
 use Esdm\Generator\Model\Model;
 use Esdm\Generator\Model\ModelFactory;
 use PHPUnit\Framework\TestCase;
@@ -20,11 +20,17 @@ use PHPUnit\Framework\TestCase;
  */
 final class EmittedGwtOverAssertTest extends TestCase
 {
-    public function testEventSourcingDbAssertsOnlyDeclaredThenFields(): void
+    /** @return iterable<string, array{object}> */
+    public static function targets(): iterable
     {
-        $files = (new SymfonyEventSourcingDbAdapter())
-            ->generate(self::model(), ['namespace' => 'App', 'appName' => 'sales'])
-            ->files();
+        yield 'esdb' => [new SymfonyEventSourcingDbAdapter()];
+        yield 'postgres' => [new SymfonyPostgresAdapter()];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('targets')]
+    public function testEveryTargetAssertsOnlyDeclaredThenFields(object $adapter): void
+    {
+        $files = $adapter->generate(self::model(), ['namespace' => 'App', 'appName' => 'sales'])->files();
 
         $test = $files['tests/Sales/OrderLifecycleTest.php'] ?? null;
         self::assertNotNull($test, 'expected an emitted GWT test');
@@ -32,26 +38,9 @@ final class EmittedGwtOverAssertTest extends TestCase
         // The declared fields are asserted...
         self::assertStringContainsString("\$events[0]->data['id']", $test);
         self::assertStringContainsString("\$events[0]->data['status']", $test);
-        // ...and the undeclared field is left to the decider — never asserted against
+        // ...and the undeclared field is left to the decider, never asserted against
         // a fabricated default (the over-assert bug would emit `'customerRef' => ''`).
         self::assertStringNotContainsString('customerRef', $test);
-    }
-
-    public function testPatchlevelReconstructsUndeclaredThenFieldsInsteadOfNull(): void
-    {
-        $files = (new SymfonyPatchlevelPostgresAdapter())
-            ->generate(self::model(), ['namespace' => 'App', 'appName' => 'sales'])
-            ->files();
-
-        $test = $files['tests/Sales/OrderLifecycleTest.php'] ?? null;
-        self::assertNotNull($test, 'expected an emitted GWT test');
-
-        // patchlevel's harness asserts released events by full equality, so the
-        // undeclared `customerRef` must carry the value the aggregate records
-        // (the command input 'REF-1'), not a fabricated null that would TypeError
-        // a non-nullable constructor arg or fail the equality.
-        self::assertStringContainsString("'REF-1', 'placed'", $test);
-        self::assertStringNotContainsString('NULL', $test);
     }
 
     private static function model(): Model
