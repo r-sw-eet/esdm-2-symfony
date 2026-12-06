@@ -19,6 +19,12 @@ final class Failure
     public const FATAL = FailureKind::Fatal;
 
     public const DETERMINISTIC_ATTEMPTS = 3;
+
+    /** The fixed text of an error whose own text, code or cause throws when read; it is judged fatal. */
+    public const UNREADABLE = 'unreadable error';
+
+    /** How deep a cause chain is read: a longer one is judged by its first links. */
+    public const CHAIN_LINKS = 32;
     public const INITIAL_DELAY_MS = 500;
     public const MAX_DELAY_MS = 30_000;
 
@@ -46,13 +52,22 @@ final class Failure
 
     public static function classify(\Throwable $error, bool $booted = true): FailureKind
     {
+        try {
+            return self::judge($error, $booted);
+        } catch (\Throwable) {
+            return self::FATAL;
+        }
+    }
+
+    private static function judge(\Throwable $error, bool $booted): FailureKind
+    {
         if (self::isConfiguration($error, !$booted)) {
             return self::MISCONFIGURED;
         }
         if (self::isTransient($error)) {
             return self::TRANSIENT;
         }
-        for ($e = $error; $e !== null; $e = $e->getPrevious()) {
+        foreach (self::chain($error) as $e) {
             if ($e instanceof DomainViolation) {
                 return self::REFUSAL;
             }
@@ -64,7 +79,16 @@ final class Failure
     /** The business rule said no; a subject the store cannot hold has no aggregate, so it is an unknown one. */
     public static function isDomainRefusal(\Throwable $error): bool
     {
-        for ($e = $error; $e !== null; $e = $e->getPrevious()) {
+        try {
+            return self::refused($error);
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    private static function refused(\Throwable $error): bool
+    {
+        foreach (self::chain($error) as $e) {
             if (method_exists($e, 'errorCode') && in_array($e->errorCode(), self::DOMAIN_REFUSALS, true)) {
                 return true;
             }
@@ -75,21 +99,63 @@ final class Failure
 
     public static function isTransient(\Throwable $error): bool
     {
+        try {
+            return self::transient($error);
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    private static function transient(\Throwable $error): bool
+    {
         if (self::isConfiguration($error)) {
             return false;
         }
         $chain = [];
-        for ($e = $error; $e !== null; $e = $e->getPrevious()) {
+        foreach (self::chain($error) as $e) {
             if (method_exists($e, 'errorCode') && in_array($e->errorCode(), self::LOST_RACES, true)) {
                 return true;
             }
-            if (self::isReadStoreTransient($e)) {
+            if (is_a($e, 'Amp\Sql\SqlConnectionException') && preg_match(self::TLS, $e->getMessage()) === 1) {
+                return false;
+            }
+            if (self::isReadStoreTransient($e) || self::isTransport($e)) {
                 return true;
             }
             $chain[] = ['class' => $e::class, 'message' => $e->getMessage()];
         }
 
         return self::isTransientChain($chain);
+    }
+
+    /**
+     * The database driver's own transport failure (refused, reset, closed by the peer, a handle closed under
+     * the call): an outage whatever its text, except a TLS failure, which no retry gets past.
+     */
+    private static function isTransport(\Throwable $e): bool
+    {
+        $transport = is_a($e, 'Amp\Sql\SqlConnectionException')
+            || ($e::class === \Error::class && $e->getMessage() === 'The connection to the database has been closed');
+
+        return $transport && preg_match(self::TLS, $e->getMessage()) !== 1;
+    }
+
+    /** A failed TLS handshake, certificate or version counts; a peer closing an established TLS link (EOF, SYSCALL, closed) is an outage. */
+    public const TLS = '/certificate|handshake|SSL_connect|wrong version number|unsupported protocol|tlsv1 alert|SSL is not enabled|does not support SSL/i';
+
+    /**
+     * The error and its causes, at most CHAIN_LINKS of them.
+     *
+     * @return list<\Throwable>
+     */
+    private static function chain(\Throwable $error): array
+    {
+        $chain = [];
+        for ($e = $error; $e !== null && count($chain) < self::CHAIN_LINKS; $e = $e->getPrevious()) {
+            $chain[] = $e;
+        }
+
+        return $chain;
     }
 
     /** The read store's own word: a code or a retry label of a call that may pass when made again. */
@@ -116,7 +182,16 @@ final class Failure
      */
     public static function isConfiguration(\Throwable $error, bool $booting = false): bool
     {
-        for ($e = $error; $e !== null; $e = $e->getPrevious()) {
+        try {
+            return self::configuration($error, $booting);
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    private static function configuration(\Throwable $error, bool $booting): bool
+    {
+        foreach (self::chain($error) as $e) {
             // an HTTP store answers a refused credential with 401 or 403 as the exception code
             if (!$e instanceof \PDOException && in_array($e->getCode(), [401, 403], true)) {
                 return true;
@@ -171,15 +246,26 @@ final class Failure
     public static function describe(\Throwable $error): string
     {
         $parts = [];
-        for ($e = $error; $e !== null; $e = $e->getPrevious()) {
+        foreach (self::chain($error) as $e) {
             $class = strrchr($e::class, '\\');
-            $part = ($class === false ? $e::class : substr($class, 1)) . ': ' . $e->getMessage();
+            $text = self::message($e);
+            $part = $text === self::UNREADABLE ? $text : ($class === false ? $e::class : substr($class, 1)) . ': ' . $text;
             if (!in_array($part, $parts, true)) {
                 $parts[] = $part;
             }
         }
 
         return implode(', caused by ', $parts);
+    }
+
+    /** The error's own text, or the fixed text when reading it throws. */
+    public static function message(\Throwable $error): string
+    {
+        try {
+            return $error->getMessage();
+        } catch (\Throwable) {
+            return self::UNREADABLE;
+        }
     }
 
     /** One subscription id shape on both stores: `pm_trial_expiry_1`, `policy_stock_first_copy_1`. */

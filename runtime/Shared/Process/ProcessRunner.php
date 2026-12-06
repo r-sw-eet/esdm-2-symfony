@@ -9,6 +9,7 @@ use App\Shared\Subscription\Cursors;
 use App\Shared\Subscription\Failure;
 use App\Shared\Subscription\FailureRule;
 use App\Shared\Subscription\Lanes;
+use App\Shared\Subscription\TransientFailure;
 
 /**
  * The process engine (1001 M11): one ordered feed per manager, one instance at a time, one atomic step
@@ -23,6 +24,9 @@ final class ProcessRunner
 
     /** Instances at most that send at once per worker. */
     public const MAX_DISPATCHES = 8;
+
+    /** Reads and reapplications of one event whose guarded commit keeps missing; then a transient failure, never counted. */
+    public const COMMIT_RACES = 16;
 
     private ?Lanes $dispatches = null;
 
@@ -191,36 +195,49 @@ final class ProcessRunner
 
     private function onEvent(ProcessDefinition $manager, string $name, FeedEvent $event, string $key): void
     {
-        $instance = $this->load($manager, $key);
-        if ($instance !== null && (($instance['halted'] ?? false) || ($instance['inbox'] ?? []) !== [])) {
-            // a halted instance applies nothing, and a repaired one applies its inbox first: the event waits in order
-            if (!in_array($event->position, array_column($instance['inbox'] ?? [], 'position'), true)) {
-                $this->store->save($manager->name(), self::park($instance, $event, $name));
-            }
+        for ($try = 1; ; $try++) {
+            $instance = $this->load($manager, $key);
+            if ($instance !== null && (($instance['halted'] ?? false) || ($instance['inbox'] ?? []) !== [])) {
+                // a halted instance applies nothing, and a repaired one applies its inbox first: the event waits in order
+                if (!in_array($event->position, array_column($instance['inbox'] ?? [], 'position'), true)) {
+                    $this->store->park($manager->name(), $key, self::inboxEntry($event, $name));
+                }
 
-            return;
+                return;
+            }
+            // a guard miss means another writer changed the instance since the read: read it again and reapply
+            if ($this->apply($manager, $instance, $name, $event, $key)) {
+                return;
+            }
+            if ($try >= self::COMMIT_RACES) {
+                // lost races say nothing against the event: the feed retries it without a count
+                throw new TransientFailure(sprintf('%s %s: event %d lost its guarded commit %d times', $manager->name(), $key, $event->position, $try));
+            }
         }
-        $this->apply($manager, $instance, $name, $event, $key);
     }
 
-    /** @param array<string, mixed>|null $instance */
-    private function apply(ProcessDefinition $manager, ?array $instance, string $name, FeedEvent $event, string $key): void
+    /**
+     * @param array<string, mixed>|null $instance
+     * @return bool false when the guarded commit missed
+     */
+    private function apply(ProcessDefinition $manager, ?array $instance, string $name, FeedEvent $event, string $key): bool
     {
         $live = $instance !== null && !$instance['retired'] && !($instance['placeholder'] ?? false);
         if ($live && $event->position <= $instance['position']) {
-            return; // a redelivery of an event already applied
+            return true; // a redelivery of an event already applied
         }
         if (!$live) {
             if (!$manager->startsWith($name)) {
-                return; // no live instance: ignored, not an error
+                return true; // no live instance: ignored, not an error
             }
             if ($instance !== null && !($instance['placeholder'] ?? false) && $event->position <= $instance['retiredAt']) {
-                return; // a redelivery never revives a retired instance
+                return true; // a redelivery never revives a retired instance
             }
-            $instance = self::fresh($manager, $key) + ['inbox' => $instance['inbox'] ?? []];
+            // the stored count of a failing first event is forgiven once it applies
+            $instance = self::fresh($manager, $key) + array_intersect_key($instance ?? [], ['inbox' => true, 'stepFailures' => true]);
         }
 
-        $this->react($manager, $instance, 'event:' . $name, $event->data, $event->time, (string) $event->position, $event->position);
+        return $this->react($manager, $instance, 'event:' . $name, $event->data, $event->time, (string) $event->position, $event->position);
     }
 
     /**
@@ -241,15 +258,19 @@ final class ProcessRunner
             $event = new FeedEvent((int) $entry['position'], (string) $entry['type'], (array) $entry['data'], new \DateTimeImmutable((string) $entry['time']));
             $rest = array_slice($instance['inbox'], 1);
             try {
-                $this->store->atomic(function () use ($manager, $instance, $entry, $event, $key, $rest): void {
-                    $this->apply($manager, ['inbox' => $rest] + $instance, (string) $entry['name'], $event, $key);
-                    // an event that changed nothing still leaves the inbox
-                    $now = $this->load($manager, $key) ?? $instance;
-                    if (($now['inbox'] ?? []) !== $rest) {
-                        $now['inbox'] = $rest;
-                        $this->store->save($manager->name(), $now);
+                $applied = $this->store->atomic(function () use ($manager, $instance, $entry, $event, $key, $rest): bool {
+                    if (!$this->apply($manager, ['inbox' => $rest] + $instance, (string) $entry['name'], $event, $key)) {
+                        return false;
                     }
+                    // an event that changed nothing still leaves the inbox
+                    $this->store->unpark($manager->name(), $key, $event->position);
+
+                    return true;
                 });
+                if (!$applied) {
+                    // another writer changed the instance meanwhile: the inbox stays as it is for the next pass
+                    return $work;
+                }
             } catch (ReactionFailed $e) {
                 $this->stumbled($manager, $key, 'event:' . $event->position, null, $e, null);
 
@@ -279,10 +300,15 @@ final class ProcessRunner
             unset($fresh['timers'][$timer]);
             $due = new \DateTimeImmutable($armed['due']);
             try {
-                $this->store->atomic(fn () => $this->react($manager, $fresh, 'timer:' . $timer, null, $due, $armed['armingId'], null));
+                $committed = $this->store->atomic(fn (): bool => $this->react($manager, $fresh, 'timer:' . $timer, null, $due, $armed['armingId'], null, $timer));
                 unset($this->pauses[$manager->name() . '|' . $instance['key']]);
             } catch (\Throwable $e) {
                 $this->stumbled($manager, $instance['key'], 'timer:' . $timer . ':' . $armed['armingId'], null, $e, null);
+                $committed = true;
+            }
+            if (!$committed) {
+                // another writer advanced the instance: this stale view fires nothing more
+                break;
             }
             $work++;
         }
@@ -296,43 +322,29 @@ final class ProcessRunner
      * @param array<string, mixed> $instance
      * @param array<string, mixed>|null $event
      */
-    private function react(ProcessDefinition $manager, array $instance, string $trigger, ?array $event, \DateTimeImmutable $time, string $triggerId, ?int $position): void
+    private function react(ProcessDefinition $manager, array $instance, string $trigger, ?array $event, \DateTimeImmutable $time, string $triggerId, ?int $position, ?string $timer = null): bool
     {
+        $from = (int) $instance['position'];
         if ($position !== null) {
             $instance['position'] = $position;
         }
+        $queued = count($instance['outbox'] ?? []);
         try {
             $instance = self::step($manager, $instance, $trigger, $event, $time, $triggerId, $this->log);
         } catch (\Throwable $e) {
-            throw new ReactionFailed($e->getMessage(), 0, $e);
+            throw new ReactionFailed(Failure::message($e), 0, $e);
         }
-        // the trigger went through and clears its step count; a command still in the outbox keeps the count of its failed sends
-        unset($instance['stepFailures']);
-        $failing = (string) ($instance['failures']['step'] ?? '');
-        if (!str_starts_with($failing, 'command:') || !in_array(substr($failing, 8), array_column($instance['outbox'] ?? [], 'id'), true)) {
-            unset($instance['failures']);
+        $commands = array_slice($instance['outbox'], $queued);
+        $committed = $timer === null
+            ? $this->store->stepped($manager->name(), $instance, $commands, (int) $position)
+            : $this->store->fired($manager->name(), $instance, $commands, $from, $timer, $triggerId);
+        // only a step that went through clears its count; the count of a failed send stays with its command
+        $forgiven = (string) ($instance['stepFailures']['step'] ?? '');
+        if ($committed && $forgiven !== '') {
+            $this->store->forgive($manager->name(), (string) $instance['key'], $forgiven);
         }
-        unset($instance['placeholder']);
-        $this->commit($manager, $instance);
-    }
 
-    /** A step's new state, timers, position and outbox go to the store in one write (0006 section 5). */
-    private function commit(ProcessDefinition $manager, array $instance): void
-    {
-        $this->store->save($manager->name(), $instance);
-    }
-
-    /**
-     * Keeps an event for an instance that cannot apply it now, after the ones already waiting.
-     *
-     * @param array<string, mixed> $instance
-     * @return array<string, mixed>
-     */
-    private static function park(array $instance, FeedEvent $event, string $name): array
-    {
-        $instance['inbox'][] = self::inboxEntry($event, $name);
-
-        return $instance;
+        return $committed;
     }
 
     /**
@@ -485,7 +497,7 @@ final class ProcessRunner
                 $this->bus->dispatch($command['command'], $command['payload'], $command['id']);
             } catch (CommandRejected $e) {
                 // a domain refusal is final (1002 section 6): the reaction is done
-                $this->log(sprintf('%s %s: %s %s rejected: %s', $manager->name(), $instance['key'], $command['command'], $command['id'], $e->getMessage()));
+                $this->log(sprintf('%s %s: %s %s rejected: %s', $manager->name(), $instance['key'], $command['command'], $command['id'], Failure::message($e)));
             } catch (\Throwable $e) {
                 $this->stumbled($manager, $instance['key'], 'command:' . $command['id'], $command['id'], $e, null);
                 break;

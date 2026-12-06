@@ -138,7 +138,8 @@ final class PostgresIndexTest extends TestCase
         foreach ($streams as $i => $stream) {
             self::assertCount(1, $stream->take(10, 1000), 'subscription ' . $i . ' handles the event');
         }
-        self::assertLessThanOrEqual(2, $this->connections() - $before, 'one connection for reads and writes, one that listens, whatever the number of subscriptions');
+        self::assertLessThanOrEqual(EventStore::FEED_CONNECTIONS, $this->connections() - $before, 'the feed pool of 3 serves every subscription, whatever their number');
+        self::assertSame(3, EventStore::FEED_CONNECTIONS, 'the family feed pool');
     }
 
     private function connections(): int

@@ -24,6 +24,15 @@ final class StoreConnection
     ) {
     }
 
+    /** cURL's TLS setup failures and replies that break HTTP: no retry gets past them. Every other transport failure, a TLS shutdown included, is an outage. */
+    private const COUNTED_CURL_CODES = [1, 3, 8, 16, 35, 53, 54, 58, 59, 60, 61, 64, 66, 77, 82, 83, 90, 91, 92, 95];
+
+    /** A failed transfer by what failed: true when the transport broke (refused, reset, closed, cut short), false for TLS or protocol. */
+    public static function transportOutage(int $curlCode): bool
+    {
+        return $curlCode !== 0 && !in_array($curlCode, self::COUNTED_CURL_CODES, true);
+    }
+
     public function client(): Client
     {
         return new Client($this->url, $this->apiToken, self::STALL_MS / 1000);
@@ -101,7 +110,8 @@ final class StoreConnection
             return match (true) {
                 $result === CURLE_COULDNT_RESOLVE_HOST => new \RuntimeException(sprintf('EventSourcingDB could not resolve host %s', (string) parse_url($url, PHP_URL_HOST))),
                 $result === CURLE_OPERATION_TIMEDOUT => new TransientFailure(sprintf('EventSourcingDB sent nothing for %d ms', $deadlineMs)),
-                $result !== CURLE_OK => new TransientFailure('EventSourcingDB connection failed: ' . curl_strerror($result)),
+                $result !== CURLE_OK && self::transportOutage($result) => new TransientFailure('EventSourcingDB connection failed: ' . curl_strerror($result)),
+                $result !== CURLE_OK => new \RuntimeException('EventSourcingDB connection failed: ' . curl_strerror($result), $result),
                 in_array($code, [401, 403], true) => new \RuntimeException(sprintf('EventSourcingDB refused the API token (HTTP %d)', $code), $code),
                 $code === 429 || $code >= 500 => new TransientFailure(sprintf('EventSourcingDB is out of reach for now (HTTP %d)', $code), $code),
                 $code < 200 || $code >= 300 => new \RuntimeException(sprintf('EventSourcingDB refused the token check (HTTP %d)', $code), $code),

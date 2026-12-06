@@ -651,6 +651,130 @@ final class ProcessTest extends TestCase
         self::assertSame(['a' => false, 'b' => true], ['a' => in_array('a', array_column(array_column($this->bus->sent, 1), 'id'), true), 'b' => in_array('b', array_column(array_column($this->bus->sent, 1), 'id'), true)], 'the other instance went on');
     }
 
+    /** R6-6: an \Error thrown by a step counts on its instance and halts it at 3; the subscription keeps running. */
+    public function testAnErrorThrownInAStepHaltsTheInstanceNotTheSubscription(): void
+    {
+        $this->definition = new FailingStepDefinition($this->definition, 'a', static fn (): \Throwable => new \Error('Call to undefined method on a broken step'));
+        $guard = $this->guard();
+        $runner = $this->runner($guard);
+        $runner->start();
+        $this->started('a', true);
+        $this->started('b', true);
+        for ($pass = 0; $pass < 10; $pass++) {
+            $runner->tick($this->at(1));
+            $this->clock += 60_000;
+        }
+
+        $halted = $this->store->load('trial-expiry', 'a');
+        self::assertNotNull($halted, implode("\n", $this->log));
+        self::assertNotFalse($halted['halted'] ?? false, 'three Errors halt the instance: ' . implode("\n", $this->log));
+        self::assertSame(3, $this->definition->throws, 'three attempts, none after the halt');
+        self::assertStringContainsString('broken step', $halted['haltedBy']['error']);
+        self::assertFalse($guard->isHalted('pm_trial_expiry_1'), 'the subscription is not halted');
+        self::assertSame('running', array_column($guard->statuses(), null, 'id')['pm_trial_expiry_1']['state']);
+        self::assertNotNull($this->store->load('trial-expiry', 'b'), 'the other instance went on');
+    }
+
+    /** R6-6: an \Error thrown by a send counts in the instance's failures and halts it at 3; the subscription keeps running. */
+    public function testAnErrorThrownInASendHaltsTheInstanceNotTheSubscription(): void
+    {
+        $guard = $this->guard();
+        $runner = $this->runner($guard);
+        $runner->start();
+        $this->started('a', true);
+        $this->started('b', true);
+        $runner->tick($this->at(1));
+        $this->bus->failFor['a'] = new \Error('Call to a member function on null in the bus');
+        for ($pass = 0; $pass < 10; $pass++) {
+            $runner->tick($this->at(3));
+            $this->clock += 60_000;
+        }
+
+        $halted = $this->store->load('trial-expiry', 'a');
+        self::assertTrue($halted['halted'], 'three Errors halt the instance: ' . implode("\n", $this->log));
+        self::assertSame(4, $this->bus->attempts, 'three attempts at the failing command, one at the other instance');
+        self::assertStringStartsWith('command:', $halted['haltedBy']['step']);
+        self::assertFalse($guard->isHalted('pm_trial_expiry_1'), 'the subscription is not halted');
+        self::assertSame('running', array_column($guard->statuses(), null, 'id')['pm_trial_expiry_1']['state']);
+        self::assertContains('b', array_column(array_column($this->bus->sent, 1), 'id'), 'the other instance went on');
+    }
+
+    /** R6-6: a step error whose text cannot be read is still counted on its instance as fatal, under a fixed text. */
+    public function testAStepErrorWhoseTextThrowsHaltsTheInstanceNotTheSubscription(): void
+    {
+        $this->definition = new FailingStepDefinition($this->definition, 'a', static fn (): \Throwable => new UnreadableError());
+        $guard = $this->guard();
+        $runner = $this->runner($guard);
+        $runner->start();
+        $this->started('a', true);
+        $this->started('b', true);
+        for ($pass = 0; $pass < 10; $pass++) {
+            $runner->tick($this->at(1));
+            $this->clock += 60_000;
+        }
+
+        $halted = $this->store->load('trial-expiry', 'a');
+        self::assertNotFalse($halted['halted'] ?? false, 'three failures halt the instance: ' . implode("\n", $this->log));
+        self::assertSame(3, $this->definition->throws);
+        self::assertStringContainsString(Failure::UNREADABLE, $halted['haltedBy']['error']);
+        self::assertSame('running', array_column($guard->statuses(), null, 'id')['pm_trial_expiry_1']['state']);
+        self::assertNotNull($this->store->load('trial-expiry', 'b'), 'the other instance went on');
+    }
+
+    /** R6-6: the same for a send. */
+    public function testASendErrorWhoseTextThrowsHaltsTheInstanceNotTheSubscription(): void
+    {
+        $guard = $this->guard();
+        $runner = $this->runner($guard);
+        $runner->start();
+        $this->started('a', true);
+        $this->started('b', true);
+        $runner->tick($this->at(1));
+        $this->bus->failFor['a'] = new UnreadableError();
+        for ($pass = 0; $pass < 10; $pass++) {
+            $runner->tick($this->at(3));
+            $this->clock += 60_000;
+        }
+
+        $halted = $this->store->load('trial-expiry', 'a');
+        self::assertTrue($halted['halted'], 'three failures halt the instance: ' . implode("\n", $this->log));
+        self::assertSame(4, $this->bus->attempts);
+        self::assertStringContainsString(Failure::UNREADABLE, $halted['haltedBy']['error']);
+        self::assertSame('running', array_column($guard->statuses(), null, 'id')['pm_trial_expiry_1']['state']);
+        self::assertContains('b', array_column(array_column($this->bus->sent, 1), 'id'), 'the other instance went on');
+    }
+
+    /** R6-6: every judgement of an unreadable error answers fatal instead of throwing. */
+    public function testAnUnreadableErrorIsJudgedFatalWithAFixedText(): void
+    {
+        $error = new \RuntimeException('wrapped', 0, new UnreadableError());
+        self::assertFalse(Failure::isTransient($error));
+        self::assertFalse(Failure::isConfiguration($error));
+        self::assertFalse(Failure::isDomainRefusal(new RefusingCodeError()));
+        self::assertSame(Failure::FATAL, Failure::classify($error));
+        self::assertSame('RuntimeException: wrapped, caused by ' . Failure::UNREADABLE, Failure::describe($error));
+        self::assertSame(Failure::UNREADABLE, Failure::message(new UnreadableError()));
+    }
+
+    /** R6-6: a cause chain is read to 32 links at most; R6-7: a handle the driver closed under the call is an outage. */
+    public function testACauseChainIsReadToThirtyTwoLinksAndAClosedHandleIsAnOutage(): void
+    {
+        $build = static function (int $transientAt): \Throwable {
+            $error = null;
+            for ($link = 40; $link >= 1; $link--) {
+                $error = $link === $transientAt ? new TransientFailure('lost', 0, $error) : new \RuntimeException('link ' . $link, 0, $error);
+            }
+
+            return $error;
+        };
+        self::assertTrue(Failure::isTransient($build(32)), 'the 32nd link is read');
+        self::assertFalse(Failure::isTransient($build(33)), 'the 33rd is not');
+        self::assertCount(Failure::CHAIN_LINKS, explode(', caused by ', Failure::describe($build(0))));
+
+        self::assertTrue(Failure::isTransient(new \Error('The connection to the database has been closed')));
+        self::assertFalse(Failure::isTransient(new \Error('Call to undefined method')));
+    }
+
     /** Catches a later event of the instance that clears the count of a command still failing in its outbox: a fourth send. */
     public function testALaterEventOfTheInstanceKeepsTheCountOfItsFailingCommand(): void
     {
@@ -1119,8 +1243,83 @@ final class MemoryStore implements ProcessStore, Cursors, Claims
 
     public function save(string $manager, array $instance): void
     {
+        $this->writing((string) $instance['key']);
+        $this->instances[$manager . '|' . $instance['key']] = (string) json_encode($instance);
+    }
+
+    public function stepped(string $manager, array $instance, array $commands, int $eventPosition): bool
+    {
+        $this->writing((string) $instance['key']);
+        $stored = $this->load($manager, (string) $instance['key']);
+        $hit = $stored === null || (empty($stored['halted']) && (!isset($stored['position']) || $stored['position'] < $eventPosition));
+
+        return $this->stepOnto($manager, $stored, $instance, $commands, $hit);
+    }
+
+    public function fired(string $manager, array $instance, array $commands, int $fromPosition, string $timer, string $armingId): bool
+    {
+        $this->writing((string) $instance['key']);
+        $stored = $this->load($manager, (string) $instance['key']);
+        $hit = $stored !== null && empty($stored['halted']) && ($stored['position'] ?? -1) === $fromPosition && ($stored['timers'][$timer]['armingId'] ?? null) === $armingId;
+
+        return $this->stepOnto($manager, $stored, $instance, $commands, $hit);
+    }
+
+    public function park(string $manager, string $key, array $entry): void
+    {
+        $this->writing($key);
+        $stored = $this->load($manager, $key);
+        if ($stored !== null) {
+            $stored['inbox'] = [...array_values(array_filter($stored['inbox'] ?? [], static fn (array $e): bool => (int) $e['position'] !== (int) $entry['position'])), $entry];
+            $this->instances[$manager . '|' . $key] = (string) json_encode($stored);
+        }
+    }
+
+    public function unpark(string $manager, string $key, int $position): void
+    {
+        $stored = $this->load($manager, $key);
+        if ($stored !== null) {
+            $stored['inbox'] = array_values(array_filter($stored['inbox'] ?? [], static fn (array $e): bool => (int) $e['position'] !== $position));
+            $this->instances[$manager . '|' . $key] = (string) json_encode($stored);
+        }
+    }
+
+    public function forgive(string $manager, string $key, string $step): void
+    {
+        $stored = $this->load($manager, $key);
+        if ($stored !== null && ($stored['stepFailures']['step'] ?? null) === $step) {
+            unset($stored['stepFailures']);
+            $this->instances[$manager . '|' . $key] = (string) json_encode($stored);
+        }
+    }
+
+    /**
+     * Like the store's guarded update: the step's own fields set, its new commands appended, the rest kept.
+     *
+     * @param array<string, mixed>|null $stored
+     * @param array<string, mixed> $instance
+     * @param list<array<string, mixed>> $commands
+     */
+    private function stepOnto(string $manager, ?array $stored, array $instance, array $commands, bool $hit): bool
+    {
+        if (!$hit) {
+            return false;
+        }
+        $record = $stored ?? ['key' => $instance['key'], 'outbox' => [], 'halted' => false, 'inbox' => []];
+        foreach (['state', 'position', 'retired', 'retiredAt', 'timers'] as $field) {
+            $record[$field] = $instance[$field];
+        }
+        $record['outbox'] = [...($record['outbox'] ?? []), ...$commands];
+        $this->instances[$manager . '|' . $instance['key']] = (string) json_encode($record);
+
+        return true;
+    }
+
+    /** The failures a test asks a write to throw. */
+    private function writing(string $key): void
+    {
         $this->saveAttempts++;
-        if ($instance['key'] === $this->failKey) {
+        if ($key === $this->failKey) {
             throw new \RuntimeException('value too long for type character varying(255)');
         }
         if ($this->failSaves > 0) {
@@ -1128,7 +1327,6 @@ final class MemoryStore implements ProcessStore, Cursors, Claims
 
             throw $this->saveError ?? new \RuntimeException('value too long for type character varying(255)');
         }
-        $this->instances[$manager . '|' . $instance['key']] = (string) json_encode($instance);
     }
 
     public function counted(string $manager, string $key, string $step, string $counter, int $count, bool $halt, ?array $haltRecord, ?array $inboxEntry, ?array $fallbackDoc = null): bool
@@ -1358,5 +1556,119 @@ final class KeyedHandler implements HandlerDefinition
     public function handle(array $event): void
     {
         $this->keys[] = \App\Shared\External\ExternalCall::key();
+    }
+}
+
+/** A definition whose step throws for one instance, counting its throws. */
+final class FailingStepDefinition implements ProcessDefinition
+{
+    public int $throws = 0;
+
+    public function __construct(private readonly ProcessDefinition $inner, private readonly string $key, private readonly \Closure $error)
+    {
+    }
+
+    public function name(): string
+    {
+        return $this->inner->name();
+    }
+
+    public function feedTypes(): array
+    {
+        return $this->inner->feedTypes();
+    }
+
+    public function commandTypes(): array
+    {
+        return $this->inner->commandTypes();
+    }
+
+    public function startsWith(string $event): bool
+    {
+        return $this->inner->startsWith($event);
+    }
+
+    public function correlationField(): string
+    {
+        return $this->inner->correlationField();
+    }
+
+    public function initialState(string $key): array
+    {
+        return $this->inner->initialState($key);
+    }
+
+    public function reacts(string $trigger): bool
+    {
+        return $this->inner->reacts($trigger);
+    }
+
+    public function condition(string $trigger, array $state, ?array $event): bool
+    {
+        return $this->inner->condition($trigger, $state, $event);
+    }
+
+    public function set(string $trigger, array $state, ?array $event): array
+    {
+        if (($event['id'] ?? null) === $this->key) {
+            $this->throws++;
+
+            throw ($this->error)();
+        }
+
+        return $this->inner->set($trigger, $state, $event);
+    }
+
+    public function cancelTimers(string $trigger): array
+    {
+        return $this->inner->cancelTimers($trigger);
+    }
+
+    public function setTimers(string $trigger): array
+    {
+        return $this->inner->setTimers($trigger);
+    }
+
+    public function due(string $timer, array $state, \DateTimeImmutable $triggerTime): ?\DateTimeImmutable
+    {
+        return $this->inner->due($timer, $state, $triggerTime);
+    }
+
+    public function emit(string $trigger, array $state, ?array $event): array
+    {
+        return $this->inner->emit($trigger, $state, $event);
+    }
+
+    public function ends(array $state): bool
+    {
+        return $this->inner->ends($state);
+    }
+}
+
+/** Text whose conversion throws, as a user object stored as an exception message can. */
+final class ThrowingText
+{
+    public function __toString(): string
+    {
+        throw new \LogicException('the text itself fails');
+    }
+}
+
+/** An error whose message cannot be read: getMessage() converts the object and throws. */
+final class UnreadableError extends \RuntimeException
+{
+    public function __construct()
+    {
+        parent::__construct('');
+        $this->message = new ThrowingText(); // @phpstan-ignore assign.propertyType
+    }
+}
+
+/** An error whose own errorCode() throws. */
+final class RefusingCodeError extends \RuntimeException
+{
+    public function errorCode(): string
+    {
+        throw new \LogicException('no code');
     }
 }

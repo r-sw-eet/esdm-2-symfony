@@ -112,7 +112,21 @@ final class EventStore
             return Failure::MISCONFIGURED;
         }
 
-        return Failure::isTransient($error) ? Failure::TRANSIENT : null;
+        return self::isTransportOutage($error) || Failure::isTransient($error) ? Failure::TRANSIENT : null;
+    }
+
+    /** How the client library reports a transfer that failed in cURL, followed by cURL's own text. */
+    private const TRANSFER_FAILED = 'Internal HttpClient: cURL handle execution failed with error: ';
+
+    /** cURL's texts for a failed TLS handshake, certificate or version, and for a reply that breaks HTTP; a peer closing an established TLS link is not among them. */
+    private const COUNTED_TRANSFER = '/SSL_connect|handshake|certificate|wrong version number|unsupported protocol|tlsv1 alert|no alternative certificate|Weird server reply|HTTP\/[23]|URL using bad|malformed|Unrecognized content encoding/i';
+
+    /** A transfer that failed in the transport (refused, reset, closed, a body cut short), judged by what failed. */
+    public static function isTransportOutage(\Throwable $error): bool
+    {
+        $message = Failure::message($error);
+
+        return str_starts_with($message, self::TRANSFER_FAILED) && preg_match(self::COUNTED_TRANSFER, substr($message, strlen(self::TRANSFER_FAILED))) !== 1;
     }
 
     /** Whether the subject holds events of the command this causation sent. */
@@ -146,7 +160,7 @@ final class EventStore
     {
         $foreign = in_array($e->getMessage(), ['Server Header is empty.', 'Server must be EventSourcingDB.'], true)
             || str_starts_with($e->getMessage(), 'Internal HttpClient: got Content-Type');
-        if ($e->getCode() >= 500 && $e->getCode() < 600 || $e->getCode() === 429 || $foreign) {
+        if ($e->getCode() >= 500 && $e->getCode() < 600 || $e->getCode() === 429 || $foreign || self::isTransportOutage($e)) {
             throw new TransientFailure('EventSourcingDB is out of reach for now: ' . $e->getMessage(), $e->getCode(), $e);
         }
     }

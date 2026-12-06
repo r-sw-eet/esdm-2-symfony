@@ -343,6 +343,8 @@ needs pure-PHP dependencies.
 
 ## Conformance
 
+Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
+
 ```sh
 scripts/conformance.sh todo      # C4 against ../esdm-extensions/conformance (this runner is the oracle)
 scripts/conformance-full.sh      # both conformance levels: C4, then level 2

@@ -73,7 +73,7 @@ final class MalformedSubjectTest extends TestCase
     {
         $failures = [
             new \RuntimeException(self::BAD_TYPE, 400),
-            new \RuntimeException('Internal HttpClient: cURL handle execution failed with error: Failed to connect to esdb port 3000', 0),
+            new \RuntimeException('Internal HttpClient: cURL handle execution failed with error: SSL certificate problem: self-signed certificate', 0),
         ];
         foreach ($failures as $failure) {
             foreach (['load', 'append'] as $call) {
@@ -91,8 +91,10 @@ final class MalformedSubjectTest extends TestCase
     /** Catches a store answer 5xx or 429 read as a final error: the store is out of reach for now, as nimbus's `unreachable`. */
     public function testAStoreThatAnswers5xxOr429IsUnreachableForNow(): void
     {
-        foreach ([500, 503, 429] as $status) {
-            $failure = new \RuntimeException('Failed to read events, ' . $status, $status);
+        $cut = 'Internal HttpClient: cURL handle execution failed with error: transfer closed with 900 bytes remaining to read';
+        foreach ([500, 503, 429, $cut] as $status) {
+            // R6-7: a transfer the transport broke is an outage on every call, as a 5xx is
+            $failure = is_int($status) ? new \RuntimeException('Failed to read events, ' . $status, $status) : new \RuntimeException($status);
             $calls = [
                 'load' => static fn (object $s): mixed => iterator_to_array($s->load('/task/1')),
                 'append' => static fn (object $s): mixed => $s->append('/task/1', [], 'c', 'pristine'),

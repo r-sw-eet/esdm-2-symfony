@@ -140,8 +140,9 @@ final class EventStream
             $result = (int) (curl_multi_info_read($this->multi)['result'] ?? CURLE_OK);
             // a lost connection or a stream the store closed is the network's failure; another status is the store's answer
             $message = $result !== CURLE_OK ? 'Observe stream failed: ' . curl_strerror($result) : sprintf('Observe stream ended (%d%s)', $code, $code === 200 ? '' : ' ' . trim($this->buffer));
-            // a store that ends the stream, restarts or answers 5xx is away for now; a 4xx is its refusal
-            $this->failure = $result !== CURLE_OK || $code === 200 || $code >= 500 || $code === 429 ? new TransientFailure($message, $code) : new \RuntimeException($message, $code);
+            // a broken transport, or a store that ends the stream, restarts or answers 5xx, is away for now; TLS, a broken reply or a 4xx counts
+            $away = $result !== CURLE_OK ? StoreConnection::transportOutage($result) : $code === 200 || $code >= 500 || $code === 429;
+            $this->failure = $away ? new TransientFailure($message, $code) : new \RuntimeException($message, $code);
         }
     }
 

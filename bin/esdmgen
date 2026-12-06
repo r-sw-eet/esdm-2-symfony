@@ -5,6 +5,7 @@ declare(strict_types=1);
 
 use Esdm\Generator\Console\GenerateCommand;
 use Esdm\Generator\Console\TargetsCommand;
+use Esdm\Generator\Support\Version;
 use Symfony\Component\Console\Application;
 
 $autoloads = [
@@ -19,7 +20,7 @@ foreach ($autoloads as $autoload) {
     }
 }
 
-$application = new Application('esdmgen - ESDM code generator', '0.1.0');
+$application = new Application('esdmgen - ESDM code generator', Version::generator());
 $application->add(new GenerateCommand());
 $application->add(new TargetsCommand());
 $application->run();

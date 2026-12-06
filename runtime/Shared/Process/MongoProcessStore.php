@@ -93,6 +93,100 @@ class MongoProcessStore implements ProcessStore
         }
     }
 
+    public function stepped(string $manager, array $instance, array $commands, int $eventPosition): bool
+    {
+        $filter = ['_id' => (string) $instance['key'], 'halted' => self::LIVE, '$or' => [['position' => ['$lt' => $eventPosition]], ['position' => ['$exists' => false]]]];
+
+        return $this->commitStep($manager, $filter, $instance, $commands, true);
+    }
+
+    public function fired(string $manager, array $instance, array $commands, int $fromPosition, string $timer, string $armingId): bool
+    {
+        // a record that never applied an event may lack its position, which reads as NO_POSITION
+        $position = $fromPosition === self::NO_POSITION ? ['$in' => [self::NO_POSITION, null]] : $fromPosition;
+        // a firing leaves the position as it is, so only the arming tells two workers firing the same timer apart
+        $filter = ['_id' => (string) $instance['key'], 'halted' => self::LIVE, 'position' => $position, 'timers.' . $timer . '.armingId' => $armingId];
+
+        return $this->commitStep($manager, $filter, $instance, $commands, false);
+    }
+
+    public function park(string $manager, string $key, array $entry): void
+    {
+        // the entry before the mark that points at it, so a crash between the two loses no event
+        $this->inbox($manager)->replaceOne(['_id' => $key . ':' . $entry['position']], ['instance' => $key, 'position' => (int) $entry['position'], 'event' => $entry], ['upsert' => true]);
+        $this->collection($manager)->updateOne(['_id' => $key], ['$set' => ['parked' => true]]);
+    }
+
+    public function unpark(string $manager, string $key, int $position): void
+    {
+        $this->inbox($manager)->deleteOne(['_id' => $key . ':' . $position]);
+        if ($this->inbox($manager)->countDocuments(['instance' => $key], ['limit' => 1]) === 0) {
+            $this->collection($manager)->updateOne(['_id' => $key], ['$unset' => ['parked' => '']]);
+            $this->remarkParked($manager, $key);
+        }
+    }
+
+    /** A park that landed between the empty count and the unset would otherwise sit in the inbox unmarked. */
+    private function remarkParked(string $manager, string $key): void
+    {
+        if ($this->inbox($manager)->countDocuments(['instance' => $key], ['limit' => 1]) > 0) {
+            $this->collection($manager)->updateOne(['_id' => $key], ['$set' => ['parked' => true]]);
+        }
+    }
+
+    public function forgive(string $manager, string $key, string $step): void
+    {
+        $this->collection($manager)->updateOne(['_id' => $key, 'failingStep' => $step], ['$unset' => ['stepFailures' => '', 'failingStep' => '']]);
+    }
+
+    /**
+     * A step's own fields in one guarded update; the outbox only grows, so a command the dispatch lane
+     * pulled meanwhile is not resent and one another step queued is not dropped.
+     *
+     * @param array<string, mixed> $filter
+     * @param array<string, mixed> $instance
+     * @param list<array<string, mixed>> $commands
+     */
+    private function commitStep(string $manager, array $filter, array $instance, array $commands, bool $upsert): bool
+    {
+        $dues = array_column($instance['timers'], 'due');
+        $update = ['$set' => [
+            'state' => (object) $instance['state'],
+            'position' => (int) $instance['position'],
+            'retired' => (bool) $instance['retired'],
+            'retiredAt' => $instance['retiredAt'],
+            'timers' => (object) $instance['timers'],
+            'nextDue' => $dues === [] ? null : min($dues),
+        ]];
+        if ($commands !== []) {
+            $update['$push'] = ['outbox' => ['$each' => array_map(self::outboxEntry(...), $commands)]];
+        }
+        if ($upsert) {
+            $update['$setOnInsert'] = ['halted' => null] + ($commands === [] ? ['outbox' => []] : []);
+        }
+        try {
+            $result = $this->collection($manager)->updateOne($filter, $update, ['upsert' => $upsert]);
+        } catch (\MongoDB\Driver\Exception\BulkWriteException $e) {
+            // the guarded upsert met an existing record its guard excludes: another writer applied first
+            if ($e->getCode() !== 11000) {
+                throw $e;
+            }
+
+            return false;
+        }
+
+        return $result->getMatchedCount() > 0 || $result->getUpsertedCount() > 0;
+    }
+
+    /**
+     * @param array<string, mixed> $command
+     * @return array<string, mixed>
+     */
+    private static function outboxEntry(array $command): array
+    {
+        return ['id' => (string) $command['id'], 'command' => (string) $command['command'], 'type' => (string) ($command['type'] ?? $command['command']), 'data' => (object) ($command['payload'] ?? $command['data'] ?? [])];
+    }
+
     public function counted(string $manager, string $key, string $step, string $counter, int $count, bool $halt, ?array $haltRecord, ?array $inboxEntry, ?array $fallbackDoc = null): bool
     {
         $previous = $count - 1;
@@ -102,7 +196,8 @@ class MongoProcessStore implements ProcessStore
                 ? ['$or' => [[$counter => ['$exists' => false]], ['failingStep' => ['$exists' => false]], ['failingStep' => ['$ne' => $step]]]]
                 : [$counter => $previous, 'failingStep' => $step]);
         $filter = ['_id' => $key, 'halted' => self::LIVE] + $guard;
-        $set = [$counter => $count, 'halted' => $halt ? $haltRecord : null];
+        // the halt is written only by the strike that halts: a count leaves the stored live mark as it is
+        $set = [$counter => $count] + ($halt ? ['halted' => $haltRecord] : []);
         if ($counter === 'stepFailures') {
             $set['failingStep'] = $step;
         }
@@ -115,7 +210,9 @@ class MongoProcessStore implements ProcessStore
             // document would make Mongo see two modifiers for the same path.
             $insert = self::document($fallbackDoc);
             unset($insert['halted'], $insert['failures'], $insert['stepFailures'], $insert['failingStep'], $insert['parked']);
-            $update['$setOnInsert'] = $insert;
+            $update['$setOnInsert'] = $insert + ($halt ? [] : ['halted' => null]);
+        } elseif (!$halt) {
+            $update['$setOnInsert'] = ['halted' => null];
         }
         try {
             $result = $this->collection($manager)->updateOne($filter, $update, ['upsert' => true]);
@@ -183,32 +280,53 @@ class MongoProcessStore implements ProcessStore
         return $this->repair($manager, $key, true);
     }
 
+    /**
+     * Touches only the halt, the counts, the skipped outbox entry, timer arming or inbox event, and the
+     * parked mark, guarded by the halt it lifts: an event parked meanwhile stays parked and is applied.
+     */
     private function repair(string $manager, string $key, bool $skip): bool
     {
-        $instance = $this->load($manager, $key);
-        if ($instance === null || !($instance['halted'] ?? false)) {
+        // the halt as stored guards the write; the instance is read after it, so it is no older than the guard
+        $halted = $this->collection($manager)->findOne(['_id' => $key], ['projection' => ['halted' => 1]] + self::ARRAYS)['halted'] ?? null;
+        $instance = $halted === null || $halted === false ? null : $this->load($manager, $key);
+        if ($instance === null) {
             return false;
         }
         $on = self::haltedOn($instance);
+        $set = ['halted' => null];
+        $unset = ['failures' => '', 'stepFailures' => '', 'failingStep' => ''];
+        $update = [];
         if ($skip && $on['command'] !== null) {
-            $instance['outbox'] = array_values(array_filter($instance['outbox'], static fn (array $c): bool => $c['id'] !== $on['command']['id']));
+            $update['$pull'] = ['outbox' => ['id' => $on['command']['id']]];
         } elseif ($skip && $on['event'] !== null && str_starts_with($on['event']['type'], 'timer')) {
             // the halted firing is dropped with its arming; left armed it would fire and halt again
+            $dues = [];
             foreach ($instance['timers'] as $name => $timer) {
                 if (($timer['armingId'] ?? null) === $on['event']['id'] && in_array($on['event']['type'], ['timer', 'timer:' . $name], true)) {
-                    unset($instance['timers'][$name]);
+                    $unset['timers.' . $name] = '';
+                } else {
+                    $dues[] = (string) $timer['due'];
                 }
             }
+            $set['nextDue'] = $dues === [] ? null : min($dues);
         } elseif ($skip && $on['event'] !== null) {
             $position = (int) $on['event']['id'];
-            $instance['inbox'] = array_values(array_filter($instance['inbox'] ?? [], static fn (array $e): bool => (int) $e['position'] !== $position));
-            $instance['position'] = max((int) ($instance['position'] ?? -1), $position);
+            // out of the inbox before the halt lifts, so the replay never applies it
+            $this->inbox($manager)->deleteOne(['_id' => $key . ':' . $position]);
+            // a redelivery of the skipped event is then a no-op
+            $update['$max'] = ['position' => $position];
+            if ($this->inbox($manager)->countDocuments(['instance' => $key], ['limit' => 1]) === 0) {
+                $unset['parked'] = '';
+            }
         }
-        $instance['halted'] = false;
-        unset($instance['haltedBy'], $instance['failures'], $instance['stepFailures']);
-        $this->save($manager, $instance);
+        $update['$set'] = $set;
+        $update['$unset'] = $unset;
+        $result = $this->collection($manager)->updateOne(['_id' => $key, 'halted' => $halted], $update);
+        if (isset($unset['parked'])) {
+            $this->remarkParked($manager, $key);
+        }
 
-        return true;
+        return $result->getMatchedCount() > 0;
     }
 
     /**
@@ -289,7 +407,7 @@ class MongoProcessStore implements ProcessStore
             'timers' => (object) $instance['timers'],
             // the tick asks only for instances that are not halted
             'nextDue' => $dues === [] ? null : min($dues),
-            'outbox' => array_map(static fn (array $c): array => ['id' => (string) $c['id'], 'command' => (string) $c['command'], 'type' => (string) ($c['type'] ?? $c['command']), 'data' => (object) ($c['payload'] ?? $c['data'] ?? [])], $instance['outbox']),
+            'outbox' => array_map(self::outboxEntry(...), $instance['outbox']),
             'halted' => $halted ? self::haltRecord($instance) : null,
         ];
         if (($failing['step'] ?? null) === 'command:' . $head) {

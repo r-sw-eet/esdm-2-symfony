@@ -26,13 +26,15 @@ final class OpsCommandTest extends TestCase
     private Database $database;
     private string $beat;
     private string $stderr = '';
+    private static ?bool $runtimeLoader = null;
 
     protected function setUp(): void
     {
         $mongo = getenv('ESDM_TEST_MONGO_URL');
         $pg = getenv('ESDM_TEST_PG_URL');
         $autoload = getenv('ESDM_TEST_MONGO_AUTOLOAD');
-        if (is_string($autoload) && $autoload !== '' && !class_exists(Client::class)) {
+        // not keyed on the driver class: the repo's dev dependencies ship it too, and the store needs the image's async library
+        if (is_string($autoload) && $autoload !== '' && !function_exists('Amp\\async')) {
             require_once $autoload;
             $own = require dirname(__DIR__, 2) . '/vendor/autoload.php';
             $own->unregister();
@@ -41,11 +43,13 @@ final class OpsCommandTest extends TestCase
         if (!is_string($mongo) || $mongo === '' || !is_string($pg) || $pg === '' || !class_exists(Client::class) || !class_exists(CommandTester::class)) {
             self::markTestSkipped('needs the app image with ESDM_TEST_MONGO_URL and ESDM_TEST_PG_URL');
         }
-        foreach (['StoreConnection', 'EventStore'] as $file) {
-            if (!class_exists('App\\Shared\\EventStore\\' . $file, false)) {
-                require_once dirname(__DIR__, 2) . '/runtime/Stores/Postgres/' . $file . '.php';
+        // the Postgres store under test loads from the runtime, not from the image's generated copy
+        self::$runtimeLoader ??= spl_autoload_register(static function (string $class): void {
+            $file = dirname(__DIR__, 2) . '/runtime/Stores/Postgres/' . substr($class, strlen('App\\Shared\\EventStore\\')) . '.php';
+            if (str_starts_with($class, 'App\\Shared\\EventStore\\') && is_file($file)) {
+                require_once $file;
             }
-        }
+        }, true, true);
         $this->database = (new Client($mongo))->selectDatabase('esdm_ops_' . bin2hex(random_bytes(4)), ['typeMap' => ['root' => 'array', 'document' => 'array', 'array' => 'array']]);
         (new EventStore(new StoreConnection($pg), 'https://test'))->setup([]);
         $this->beat = sys_get_temp_dir() . '/esdm-ops-test-' . getmypid() . '.alive';

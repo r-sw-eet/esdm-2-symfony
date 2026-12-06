@@ -313,6 +313,23 @@ final class SubscriptionRuleTest extends TestCase
         self::assertSame(3, $this->statuses->load('todos_1')['attempts']);
     }
 
+    /** An engine error is not an exception, yet the lane counts it like one and halts on the event after three. */
+    public function testAHandlerThatThrowsAnErrorHaltsTheSubscriptionAfterThree(): void
+    {
+        $fanout = new Fanout($this->rule(), $this->cursors);
+        $calls = 0;
+        $fanout->add('todos_1', '/todo', null, static fn ($raw) => $raw, static function () use (&$calls): void {
+            $calls++;
+            throw new \Error('Call to a member function on null');
+        });
+        $fanout->deliverAll([[0, '/todo/0', 'todo.todo.added', 'a']]);
+
+        self::assertSame(3, $calls);
+        $status = $this->statuses->load('todos_1');
+        self::assertSame(['halted', 3, '0'], [$status['state'], $status['attempts'], $status['event']['id'] ?? null]);
+        self::assertNull($fanout->from(), 'the halted event stays before the cursor');
+    }
+
     /**
      * Catches a repair seen only when the next event arrives: a halted subscription on a quiet stream
      * takes the operator's retry on the loop's next pass, with no event to wake it.

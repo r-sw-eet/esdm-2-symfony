@@ -75,16 +75,15 @@ final class ExternalTest extends TestCase
     /** Catches an idle read timeout: a provider that drips its answer byte by byte holds the call past the family's 10 s total. */
     public function testACallEndsAfterTheTotalOutboundTimeout(): void
     {
-        $server = stream_socket_server('tcp://127.0.0.1:0');
-        self::assertNotFalse($server);
-        $port = (int) substr((string) stream_socket_get_name($server, false), strrpos((string) stream_socket_get_name($server, false), ':') + 1);
-        $drip = proc_open([PHP_BINARY, '-r', '$s = stream_socket_server("tcp://127.0.0.1:' . ($port + 1) . '"); $c = stream_socket_accept($s, 30); fread($c, 8192); fwrite($c, "HTTP/1.1 200 OK\\r\\nContent-Length: 30\\r\\n\\r\\n"); for ($i = 0; $i < 30; $i++) { fwrite($c, "x"); sleep(1); }'], [], $pipes);
-        fclose($server);
-        usleep(300_000);
+        // the server picks its own free port and names it once it listens, so the call never races its start
+        $drip = proc_open([PHP_BINARY, '-r', '$s = stream_socket_server("tcp://127.0.0.1:0"); $n = (string) stream_socket_get_name($s, false); echo substr($n, strrpos($n, ":") + 1), "\\n"; $c = stream_socket_accept($s, 30); fread($c, 8192); fwrite($c, "HTTP/1.1 200 OK\\r\\nContent-Length: 30\\r\\n\\r\\n"); for ($i = 0; $i < 30; $i++) { fwrite($c, "x"); sleep(1); }'], [1 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($drip);
+        $port = (int) fgets($pipes[1]);
+        self::assertGreaterThan(0, $port, 'the server names the port it listens on');
         $started = microtime(true);
         try {
             // the status had arrived: like nimbus, the call counts it and stops reading at the deadline
-            self::assertSame(200, ExternalCall::send('postbox', 'send', 'POST', 'http://127.0.0.1:' . ($port + 1) . '/x', [], [], 1, 0.0));
+            self::assertSame(200, ExternalCall::send('postbox', 'send', 'POST', 'http://127.0.0.1:' . $port . '/x', [], [], 1, 0.0));
             self::assertLessThan(12.0, microtime(true) - $started, 'the call took longer than OUTBOUND_TIMEOUT_MS');
         } finally {
             proc_terminate($drip);

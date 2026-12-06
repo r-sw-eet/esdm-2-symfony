@@ -8,6 +8,7 @@ use Esdm\Generator\Adapter\GeneratedProject;
 use Esdm\Generator\Adapter\Symfony\StoreSeam;
 use Esdm\Generator\Model\Model;
 use Esdm\Generator\Support\Str;
+use Esdm\Generator\Support\Version;
 
 /**
  * Writes `modules.json` beside the compose file: which generated files hold each module of the 1001
@@ -198,6 +199,8 @@ final class Modules
         $document = [
             'format' => self::FORMAT,
             'generator' => 'esdm-2-symfony',
+            'generatorVersion' => Version::generator(),
+            'blueprint' => Version::BLUEPRINT,
             'target' => $seam->name(),
             'language' => 'php',
             'eventStore' => $postgres ? 'postgresql' : 'eventsourcingdb',

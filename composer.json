@@ -2,6 +2,7 @@
     "name": "esdm2symfony/generator",
     "description": "Generate runnable event-sourced code from an ESDM model. Adapter-based: one target per framework + database + event-sourcing library.",
     "type": "project",
+    "version": "0.3.0",
     "license": "MIT",
     "require": {
         "php": "~8.2.0 || ~8.3.0 || ~8.4.0 || ~8.5.0",

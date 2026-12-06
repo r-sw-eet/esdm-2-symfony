@@ -70,7 +70,8 @@ final class PostgresFrozenFeedTest extends TestCase
         [$error, $took] = self::timed(static fn () => $store->after(-1, 10));
         self::assertNotNull($error, sprintf('the read answered after %.1f s', $took));
         self::assertSame(Failure::TRANSIENT, Failure::classify($error), Failure::describe($error));
-        self::assertGreaterThan(StoreConnection::READ_DEADLINE_MS / 1000 - 0.5, $took);
+        // a fresh pool connection may end it earlier, at the connect timeout; the read deadline bounds it either way
+        self::assertGreaterThan(StoreConnection::PG_CONNECT_TIMEOUT_MS / 1000 - 0.5, $took);
         self::assertLessThan(StoreConnection::READ_DEADLINE_MS / 1000 + 2.0, $took);
 
         unlink($this->flag);
