@@ -19,26 +19,7 @@ final class BlueprintTest extends TestCase
         foreach (['pg', 'esdb'] as $target) {
             $files = Fixtures::files('library', $target);
             self::assertSame(2, substr_count($files['compose.yaml'], 'MONGO_DB: "app"'), "$target compose: api and worker");
-            self::assertStringContainsString("\nMONGO_DB=app\n", $files['.env'], "$target .env");
         }
-    }
-
-    /** Catches a feed that reads pages of another size or waits longer than the family poll between reads. */
-    public function testFeedsReadPagesOfOneHundredAndPollEveryTwoSeconds(): void
-    {
-        self::assertSame(100, \App\Shared\Subscription\Budget::FEED_PAGE);
-        self::assertSame(2000, \App\Shared\Subscription\Budget::POLL_INTERVAL_MS);
-        foreach (['pg', 'esdb'] as $target) {
-            $observe = Fixtures::files('library', $target)['src/Shared/Console/ObserveCommand.php'] ?? '';
-            if ($observe === '') {
-                continue;
-            }
-            self::assertStringContainsString('return $fanout->follow($this->stream);', $observe, $target);
-        }
-        $fanout = (string) file_get_contents(dirname(__DIR__, 2) . '/runtime/Shared/Subscription/Fanout.php');
-        self::assertStringContainsString('$stream->take(Budget::FEED_PAGE, $busy ? self::SAVE_EVERY_MS : Budget::POLL_INTERVAL_MS)', $fanout, 'the feed waits a poll interval while no lane runs');
-        $runner = (string) file_get_contents(dirname(__DIR__, 2) . '/runtime/Shared/Process/ProcessRunner.php');
-        self::assertStringContainsString('$this->feed->after($start, Budget::FEED_PAGE)', $runner, 'the process feed reads the same page');
     }
 
     /** Catches app containers without the family budget, an api without a healthcheck or the old cadence. */

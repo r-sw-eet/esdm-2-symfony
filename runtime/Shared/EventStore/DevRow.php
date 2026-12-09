@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Shared\EventStore;
 
-/** The uniform 0004 `/_dev/events` row of one stored event, the same on every store. */
+/** The uniform 1003 `/_dev/events` row of one stored event, the same on every store. */
 final class DevRow
 {
     /**

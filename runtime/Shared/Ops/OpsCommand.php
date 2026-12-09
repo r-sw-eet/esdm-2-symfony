@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace App\Shared\Ops;
 
-use App\Shared\Subscription\SubscriptionState;
 use App\Shared\EventStore\EventStore;
-use App\Shared\Process\MongoProcessStore;
+use App\Shared\Process\Instances;
 use App\Shared\Subscription\Failure;
+use App\Shared\Subscription\Registry;
 use MongoDB\Database;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -21,7 +21,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 /**
  * The repair CLI (1001 M16), the same in every generator: `status [--alive]`, `retry <id>`,
  * `skip <id> <event>`, `retry-instance <pm> <instance>`, `skip-instance <pm> <instance> <command>`.
- * Every answer is one JSON document; it talks to the stores only, never to a running process.
+ * On PostgreSQL also `verify`, which checks the hash chain of the events. Every answer is one JSON document; it talks to the stores only, never to a running process.
  */
 #[AsCommand('app:ops', 'Show and repair halted subscriptions and process instances.')]
 final class OpsCommand extends Command
@@ -34,7 +34,7 @@ final class OpsCommand extends Command
     /** Where the critical lines of a repair go: stderr, beside the JSON answer on stdout. */
     private ?OutputInterface $errors = null;
 
-    private const USAGE_TEXT = 'usage: ops status [--alive] | retry <subscription> | skip <subscription> <eventId> | retry-instance <pm> <instance> | skip-instance <pm> <instance> <commandId>';
+    private const USAGE_TEXT = 'usage: ops status [--alive] | retry <subscription> | skip <subscription> <eventId> | retry-instance <pm> <instance> | skip-instance <pm> <instance> <commandId>' . (EventStore::HAS_CHAIN ? ' | verify' : '');
 
     public function __construct(
         private readonly StatusBoard $board,
@@ -70,7 +70,7 @@ final class OpsCommand extends Command
     {
         $action = (string) $input->getArgument('action');
         $args = array_values(array_map('strval', (array) $input->getArgument('arguments')));
-        $arity = ['status' => 0, 'retry' => 1, 'skip' => 2, 'retry-instance' => 2, 'skip-instance' => 3][$action] ?? null;
+        $arity = ['status' => 0, 'retry' => 1, 'skip' => 2, 'retry-instance' => 2, 'skip-instance' => 3, ...(EventStore::HAS_CHAIN ? ['verify' => 0] : [])][$action] ?? null;
         if ($arity === null || count($args) !== $arity || ($input->getOption('alive') && $action !== 'status')) {
             $error = $output instanceof ConsoleOutputInterface ? $output->getErrorOutput() : $output;
             $error->writeln(self::USAGE_TEXT);
@@ -94,103 +94,91 @@ final class OpsCommand extends Command
                 'status' => $this->opsStatus($answer),
                 'retry' => $this->opsRetry($args[0], $answer),
                 'skip' => $this->opsSkip($args[0], $args[1], $answer),
-                'skip-instance' => $this->opsSkipInstance($args[0], $args[1], $args[2] ?? null, $answer),
+                'skip-instance' => $this->opsSkipInstance($args[0], $args[1], $args[2], $answer),
+                'verify' => $this->opsVerify($answer),
                 default => $this->opsRetryInstance($args[0], $args[1], $answer),
             };
         } catch (\Throwable $e) {
-            return $answer(['error' => Failure::isConfiguration($e) ? 'MISCONFIGURED' : 'STORE_UNAVAILABLE', 'message' => Failure::describe($e)], self::STORE);
+            return $answer(['error' => Failure::isMisconfigured($e) ? 'MISCONFIGURED' : 'STORE_UNAVAILABLE', 'message' => Failure::describe($e)], self::STORE);
         }
     }
 
     private function opsStatus(\Closure $answer): int
     {
         $subscriptions = $this->board->statuses();
-        $report = Health::report(['eventStore' => ($this->eventStore->startPing(Health::DEADLINE_MS))() ? 'OK' : 'ERROR', 'readStore' => 'OK'], $subscriptions, $this->board->haltedProcesses(null));
+        $report = Health::report(['eventStore' => ($this->eventStore->startPing(Health::DEADLINE_MS))() ? 'OK' : 'ERROR', 'readStore' => 'OK'], $subscriptions, $this->board->haltedProcesses(null), WorkerBeat::silent($this->database));
         $report = ['status' => $report['status'], 'subscriptions' => array_map(Health::entry(...), $subscriptions)] + $report;
         $troubled = $report['haltedSubscriptions'] !== [] || $report['haltedProcesses'] !== [] || $report['degraded'] !== [];
 
         return $answer($report, $troubled ? self::HALTED : 0);
     }
 
+    private function opsVerify(\Closure $answer): int
+    {
+        $report = $this->eventStore->verify();
+
+        return $answer($report, $report['intact'] ? 0 : self::HALTED);
+    }
+
     private function opsRetry(string $id, \Closure $answer): int
     {
-        $status = $this->known($id);
-        if ($status === null) {
+        if (!$this->board->has($id)) {
             return $answer(['error' => 'UNKNOWN_SUBSCRIPTION', 'message' => 'no subscription ' . $id], self::UNKNOWN);
         }
-        if ($status['state'] !== SubscriptionState::Halted->value || !$this->board->cursors()->retry($id)) {
-            return $answer(['error' => 'NOT_HALTED', 'message' => $id . ' is ' . $status['state']], self::HALTED);
-        }
+        $repair = Registry::retry($this->board->cursors(), $id);
 
-        return $answer(['retried' => $id, 'event' => $status['event']], 0);
+        return $repair['ok'] ? $answer(['retried' => $id, 'event' => $repair['event'] ?? null], 0) : $answer(self::refusal($repair), self::HALTED);
     }
 
     private function opsSkip(string $id, string $eventId, \Closure $answer): int
     {
-        $status = $this->known($id);
-        if ($status === null) {
+        if (!$this->board->has($id)) {
             return $answer(['error' => 'UNKNOWN_SUBSCRIPTION', 'message' => 'no subscription ' . $id], self::UNKNOWN);
         }
-        if ($status['state'] !== SubscriptionState::Halted->value) {
-            return $answer(['error' => 'NOT_HALTED', 'message' => $id . ' is ' . $status['state']], self::HALTED);
-        }
-        // a failed read has no event to pass over
-        if (($status['event']['id'] ?? null) !== $eventId || ($status['event']['type'] ?? null) === 'read-after' || !$this->board->cursors()->skip($id, $eventId)) {
-            return $answer(['error' => 'WRONG_EVENT', 'message' => sprintf('%s is halted on event %s', $id, (string) ($status['event']['id'] ?? '?'))], self::HALTED);
+        $repair = Registry::skip($this->board->cursors(), $id, $eventId);
+        if (!$repair['ok']) {
+            return $answer(self::refusal($repair), self::HALTED);
         }
         $this->errors?->writeln(sprintf('CRITICAL Subscription %s skips event %s by ops skip', $id, $eventId));
 
-        return $answer(['skipped' => $id, 'event' => $status['event']], 0);
+        return $answer(['skipped' => $id, 'event' => $repair['event'] ?? null], 0);
     }
 
-    private function opsRetryInstance(string $pm, string $key, \Closure $answer): int
+    private function opsRetryInstance(string $pm, string $instance, \Closure $answer): int
     {
-        return $this->instance(false, $pm, $key, null, $answer);
+        return $this->instance($pm, $instance, null, $answer);
     }
 
-    private function opsSkipInstance(string $pm, string $key, ?string $target, \Closure $answer): int
+    private function opsSkipInstance(string $pm, string $instance, string $id, \Closure $answer): int
     {
-        return $this->instance(true, $pm, $key, $target, $answer);
+        return $this->instance($pm, $instance, $id, $answer);
     }
 
-    private function instance(bool $skip, string $pm, string $key, ?string $target, \Closure $answer): int
+    private function instance(string $pm, string $instance, ?string $skip, \Closure $answer): int
     {
         $manager = $this->board->manager($pm);
         if ($manager === null) {
             return $answer(['error' => 'UNKNOWN_PROCESS', 'message' => 'no process manager ' . $pm], self::UNKNOWN);
         }
-        $store = new MongoProcessStore($this->database);
-        $instance = $store->load($manager, $key);
-        if ($instance === null) {
-            return $answer(['error' => 'UNKNOWN_INSTANCE', 'message' => sprintf('%s has no instance %s', $pm, $key)], self::UNKNOWN);
+        $instances = new Instances($this->database, $manager);
+        $repair = $skip === null ? $instances->retryInstance($instance) : $instances->skipInstance($instance, $skip);
+        if (!$repair['ok']) {
+            return $answer(self::refusal($repair), $repair['code'] === 'UNKNOWN_INSTANCE' ? self::UNKNOWN : self::HALTED);
         }
-        if (!($instance['halted'] ?? false)) {
-            return $answer(['error' => 'NOT_HALTED', 'message' => sprintf('%s %s is not halted', $pm, $key)], self::HALTED);
+        if ($skip === null) {
+            return $answer(['retried' => $pm, 'instance' => $instance, 'inbox' => $repair['inbox']], 0);
         }
-        $halt = MongoProcessStore::haltedOn($instance);
-        if ($skip && $target !== ($halt['command']['id'] ?? $halt['event']['id'] ?? null)) {
-            return $answer(['error' => $halt['command'] !== null ? 'WRONG_COMMAND' : 'WRONG_EVENT', 'message' => sprintf('%s %s is halted on %s', $pm, $key, (string) ($halt['command']['id'] ?? $halt['event']['id'] ?? '?'))], self::HALTED);
-        }
-        $skip ? $store->skipInstance($manager, $key) : $store->retryInstance($manager, $key);
-        $waiting = count(($store->load($manager, $key) ?? [])['inbox'] ?? []);
-        if ($skip) {
-            $this->errors?->writeln(sprintf('CRITICAL %s instance %s skips %s by ops skip-instance', $pm, $key, (string) $target));
+        $this->errors?->writeln(sprintf('CRITICAL %s instance %s skips %s by ops skip-instance', $pm, $instance, $skip));
 
-            return $answer(['skipped' => $pm, 'instance' => $key, 'command' => $halt['command'], 'event' => $halt['event'], 'inbox' => $waiting], 0);
-        }
-
-        return $answer(['retried' => $pm, 'instance' => $key, 'inbox' => $waiting], 0);
+        return $answer(['skipped' => $pm, 'instance' => $instance, 'command' => $repair['command'], 'event' => $repair['event'], 'inbox' => $repair['inbox']], 0);
     }
 
-    /** @return array<string, mixed>|null the stored status of a subscription the app runs */
-    private function known(string $id): ?array
+    /**
+     * @param array{code?: string, message?: string} $repair
+     * @return array{error: string, message: string}
+     */
+    private static function refusal(array $repair): array
     {
-        foreach ($this->board->statuses() as $status) {
-            if ($status['id'] === $id) {
-                return $status;
-            }
-        }
-
-        return null;
+        return ['error' => $repair['code'] ?? '', 'message' => $repair['message'] ?? ''];
     }
 }

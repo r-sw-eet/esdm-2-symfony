@@ -24,8 +24,9 @@ use OpenTelemetry\SDK\Metrics\MetricReader\ExportingReader;
 use OpenTelemetry\SDK\Resource\ResourceInfo;
 use OpenTelemetry\SDK\Trace\SpanProcessor\BatchSpanProcessor;
 use OpenTelemetry\SDK\Trace\TracerProvider;
-use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Uid\Uuid;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Uid\Ulid;
 
 /**
  * The family's telemetry contract (blueprint R3-5): the HTTP server span, `router.route` per command or
@@ -113,15 +114,20 @@ final class Telemetry
         }
     }
 
+    /** The correlation id of a request, which `HttpSpans` has settled. */
+    public static function correlationId(Request $request): string
+    {
+        return (string) ($request->attributes->get(self::CORRELATION) ?? Ulid::generate());
+    }
+
     /**
-     * Routes one command or query: the `router.route` span and the router metrics. An answer of 400 or
-     * more, or a throw, is a failed route.
+     * Routes one command or query: the `router.route` span and the router metrics. A throw is a failed route.
      *
-     * @template R of Response
+     * @template R
      * @param \Closure(): R $route
      * @return R
      */
-    public static function route(string $router, string $type, string $correlationId, \Closure $route): Response
+    public static function route(string $router, string $type, string $correlationId, \Closure $route): mixed
     {
         $span = self::tracer()->spanBuilder('router.route')->setSpanKind(SpanKind::KIND_INTERNAL)->setAttributes([
             'messaging.system' => 'nimbusRouter',
@@ -134,10 +140,10 @@ final class Telemetry
         $began = hrtime(true);
         $ok = false;
         try {
-            $response = $route();
-            $ok = $response->getStatusCode() < 400;
+            $answer = $route();
+            $ok = true;
 
-            return $response;
+            return $answer;
         } catch (\Throwable $e) {
             $span->recordException($e);
 
@@ -189,12 +195,13 @@ final class Telemetry
     }
 
     /** The HTTP server span of a request; the caller ends it with its status through `answered`. */
-    public static function request(string $method, string $path, string $target, string $correlationId): SpanInterface
+    public static function request(string $method, string $path, string $correlationId): SpanInterface
     {
         return self::tracer()->spanBuilder('HTTP ' . $method . ' ' . $path)->setSpanKind(SpanKind::KIND_SERVER)->setAttributes([
             'http.method' => $method,
             'url.path' => $path,
-            'http.target' => $target,
+            // without the query string, which holds what a person typed
+            'http.target' => $path,
             'correlation_id' => $correlationId,
         ])->startSpan();
     }

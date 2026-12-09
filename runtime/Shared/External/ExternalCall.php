@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace App\Shared\External;
 
 use App\Shared\Subscription\Causation;
+use App\Shared\EventStore\StoredEvent;
+use App\Shared\Subscription\Failure;
+use App\Shared\Subscription\Subscription;
 use App\Shared\Subscription\TransientFailure;
 
 /** One outbound HTTP call with its auth, its retry, and one structured log line per attempt (0010 §2). */
@@ -17,6 +20,12 @@ final class ExternalCall
     public const OUTBOUND_TIMEOUT_MS = 10_000;
 
     public const HANDLER_ROUNDS = 2;
+
+    /** The receiver is overloaded or being deployed: a later attempt gets past it, like one without an answer. */
+    public const TRANSIENT_STATUSES = [429, 502, 503, 504];
+
+    /** How much of an answer a log line holds when the wiring asks for it. */
+    public const LOGGED_ANSWER_CHARS = 2000;
 
     /** The idempotency key of the call under way: the causation id of its delivery and its index. */
     private static ?string $key = null;
@@ -51,8 +60,22 @@ final class ExternalCall
     }
 
     /**
+     * The handler as a subscription: one lane per source subject, so calls about one thing go out in order (1001 M16).
+     *
+     * @param \Closure(array<string, mixed>): StoredEvent $check
+     */
+    public static function subscription(HandlerDefinition $handler, \Closure $check): Subscription
+    {
+        $id = Failure::subscriptionId('handler', $handler->name());
+
+        return new Subscription($id, '/', $handler->types(), $check, static fn (StoredEvent $event): string => $event->subject, static function (StoredEvent $event) use ($handler, $id): void {
+            self::during($id, $event->id, static fn () => $handler->handle($event->payload));
+        });
+    }
+
+    /**
      * One run of a handler's side effects (0010): each in order, each up to HANDLER_ROUNDS rounds before the next.
-     * An unwired call is passed over; a provider that never answered is transient (1002 section 16).
+     * A provider that never answered is transient; an unwired call counts like any other failure (1002 section 16).
      *
      * @param list<\Closure(): mixed> $effects
      */
@@ -66,9 +89,6 @@ final class ExternalCall
                 try {
                     $effect();
                     break;
-                } catch (NotWired $e) {
-                    self::log(['handler' => $handler, 'error' => $e->getMessage()]);
-                    break;
                 } catch (CallFailed $e) {
                     self::log(['handler' => $handler, 'round' => $round, 'of' => self::HANDLER_ROUNDS, 'error' => $e->getMessage()]);
                     if ($round === self::HANDLER_ROUNDS) {
@@ -81,123 +101,141 @@ final class ExternalCall
     }
 
     /**
-     * @param array{kind?: string, env?: string, header?: string} $auth
-     * @param array<string, mixed> $body
+     * The request with its declared retry. Only an answer that arrived whole counts as delivered: a cut-off one is an
+     * unknown outcome, and the same key keeps its retry safe.
+     *
+     * @param array{system: string, capability: string, method: string, path: string, base: string, env: string, auth: ?array{kind: string, env: string, header: string}, times: int, backoff: float, log: bool} $call
+     * @param array<string, mixed> $params the values of the holes in the path
+     * @param array<string, mixed>|null $body
      */
-    public static function send(string $system, string $capability, string $method, string $url, array $body, array $auth, int $times, float $backoff): int
+    public static function send(array $call, array $params, ?array $body): int
     {
-        $times = max($times, 1);
+        ['system' => $system, 'capability' => $capability, 'auth' => $auth] = $call;
+        // the path as the wiring file has it: the filled one can hold a secret
+        $name = sprintf('%s.%s %s %s: ', $system, $capability, $call['method'], $call['path']);
+        $base = rtrim(self::env($call['env']) ?: $call['base'], '/');
+        $missing = $auth !== null && self::env($auth['env']) === '' ? $auth['env'] : ($base === '' ? $call['env'] : null);
+        if ($missing !== null) {
+            throw new CallFailed($name . $missing . ' is not set');
+        }
+        $segments = [];
+        foreach ($params as $param => $value) {
+            $text = (string) self::typed('string', $value);
+            if (in_array($text, ['', '.', '..'], true)) {
+                throw new CallFailed(sprintf('%sthe path value %s is %s', $name, $param, json_encode($text)));
+            }
+            $segments['{' . $param . '}'] = rawurlencode($text);
+        }
+        $url = $base . strtr($call['path'], $segments);
+        $payload = $body === null ? null : json_encode((object) $body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         $last = '';
-        $status = 0;
-        $answered = false;
-        for ($attempt = 1; $attempt <= $times; $attempt++) {
-            $context = stream_context_create(['http' => [
-                'method' => $method,
-                'header' => implode("\r\n", self::headers($auth)),
-                'content' => (string) json_encode($body),
-                'timeout' => self::OUTBOUND_TIMEOUT_MS / 1000,
-                'ignore_errors' => true,
-            ]]);
-            $deadline = microtime(true) + self::OUTBOUND_TIMEOUT_MS / 1000;
-            error_clear_last();
-            $stream = @fopen($url, 'r', false, $context);
-            $why = $stream === false ? (string) (error_get_last()['message'] ?? 'no answer') : '';
-            $answer = $stream === false ? false : self::readUntil($stream, $deadline);
-            if ($stream !== false && $answer === false) {
-                $why = 'no answer within ' . self::OUTBOUND_TIMEOUT_MS . ' ms';
-            }
-            $headers = $stream === false ? [] : (array) (stream_get_meta_data($stream)['wrapper_data'] ?? []);
-            if ($stream !== false) {
-                fclose($stream);
-            }
-            $status = 0;
-            foreach ($headers as $header) {
-                if (preg_match('#^HTTP/\S+\s+(\d+)#', $header, $m) === 1) {
-                    $status = (int) $m[1];
-                }
-            }
-            $answered = $answered || $answer !== false;
-            $last = $answer === false ? 'no answer from ' . $url . ($why === '' ? '' : ' (' . $why . ')') : 'HTTP ' . $status;
-            self::log(['externalCall' => $system . '.' . $capability, 'attempt' => $attempt, 'status' => $status]);
-            if ($status >= 200 && $status < 300) {
+        $counts = false;
+        for ($attempt = 1; $attempt <= max($call['times'], 1); $attempt++) {
+            [$status, $error, $answer] = self::request($call['method'], $url, $payload, self::headers($auth));
+            self::log(['externalCall' => $system . '.' . $capability, 'attempt' => $attempt, 'status' => $status]
+                + ($error === null ? [] : ['error' => $error])
+                + ($call['log'] && $error === null ? ['answer' => mb_substr($answer, 0, self::LOGGED_ANSWER_CHARS, 'UTF-8')] : []));
+            if ($error === null && $status >= 200 && $status < 300) {
                 return $status;
             }
-            if ($attempt < $times) {
-                usleep((int) ($backoff * $attempt * 1_000_000));
+            $counts = $counts || ($status > 0 && !in_array($status, self::TRANSIENT_STATUSES, true));
+            $last = $error ?? 'HTTP ' . $status;
+            if ($attempt < $call['times']) {
+                usleep((int) ($call['backoff'] * $attempt * 1_000_000));
             }
         }
 
-        $failure = sprintf('%s.%s failed after %d attempt(s): %s', $system, $capability, $times, $last);
-
-        // no answer at all is an outage of the provider, which a later run gets past
-        throw new CallFailed($failure, $status, $answered ? null : new TransientFailure($failure));
+        throw new CallFailed($name . $last, 0, $counts ? null : new TransientFailure($name . $last));
     }
 
     /**
-     * The answer, or false when it is not complete by the deadline: the stream timeout alone only bounds the pause between bytes.
-     *
-     * @param resource $stream
+     * @param list<string> $headers
+     * @return array{0: int, 1: ?string, 2: string} the status, 0 without an answer, one word for an answer that is not whole, and the answer
      */
-    private static function readUntil($stream, float $deadline): string|false
+    private static function request(string $method, string $url, ?string $body, array $headers): array
     {
-        $answer = '';
-        while (!feof($stream)) {
-            $left = $deadline - microtime(true);
-            if ($left <= 0) {
-                return false;
-            }
-            stream_set_timeout($stream, (int) $left, (int) (($left - (int) $left) * 1_000_000));
-            $chunk = fread($stream, 8192);
-            if ($chunk === false) {
-                return false;
-            }
-            $answer .= $chunk;
-        }
+        $status = 0;
+        $call = curl_init($url);
+        curl_setopt_array($call, [
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_HTTPHEADER => [...$headers, 'Expect:'],
+            CURLOPT_RETURNTRANSFER => true,
+            // another address never gets the body, the credential or the key of this one
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_NOSIGNAL => true,
+            CURLOPT_TIMEOUT_MS => self::OUTBOUND_TIMEOUT_MS,
+            // the status counts from the moment it arrives, whatever becomes of the body
+            CURLOPT_HEADERFUNCTION => static function ($call, string $line) use (&$status): int {
+                if (preg_match('#^HTTP/\S+\s+([2-9]\d\d)#', $line, $m) === 1) {
+                    $status = (int) $m[1];
+                }
 
-        return $answer;
+                return strlen($line);
+            },
+        ] + ($body === null ? [CURLOPT_NOBODY => $method === 'HEAD'] : [CURLOPT_POSTFIELDS => $body]));
+        $answer = curl_exec($call);
+        $error = curl_errno($call);
+
+        return [$status, match (true) {
+            $error === CURLE_OK => null,
+            $status > 0 => 'broken-answer',
+            $error === CURLE_OPERATION_TIMEDOUT => 'timeout',
+            in_array($error, [CURLE_URL_MALFORMAT, CURLE_COULDNT_RESOLVE_HOST], true) => 'dns',
+            in_array($error, [CURLE_SSL_CONNECT_ERROR, CURLE_SSL_CACERT, CURLE_SSL_CERTPROBLEM, CURLE_SSL_PEER_CERTIFICATE, CURLE_SSL_CACERT_BADFILE], true) => 'tls',
+            $error === CURLE_COULDNT_CONNECT => 'refused',
+            default => 'reset',
+        }, is_string($answer) ? $answer : ''];
     }
 
-    /** `${NAME}` takes the env var; `<SYSTEM>_BASE_URL` overrides a literal base url. */
-    public static function baseUrl(string $system, string $declared): string
+    /** A value in the type the wiring file declares; a missing one stays null. */
+    public static function typed(string $type, mixed $value): mixed
     {
-        if (preg_match('/^\$\{([A-Z0-9_]+)\}$/', $declared, $m) === 1) {
-            return rtrim((string) getenv($m[1]), '/');
-        }
-        $override = getenv(strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '_', $system)) . '_BASE_URL');
+        return match (true) {
+            $value === null => null,
+            $type === 'integer' => is_numeric($value) || is_bool($value) ? (int) $value : null,
+            $type === 'number' => is_numeric($value) || is_bool($value) ? +$value : null,
+            $type === 'boolean' => !in_array($value, [false, 0, 0.0, ''], true),
+            $type === 'string' && !is_string($value) => json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            default => $value,
+        };
+    }
 
-        return rtrim(is_string($override) && $override !== '' ? $override : $declared, '/');
+    /** A handler whose constraint does not hold makes no call; the event is done. */
+    public static function skipped(string $handler, string $constraint): void
+    {
+        self::log(['handler' => $handler, 'event' => self::$delivery[1] ?? '', 'skipped' => $constraint]);
+    }
+
+    private static function env(string $name): string
+    {
+        return $name === '' ? '' : (string) getenv($name);
     }
 
     /** @param array<string, mixed> $line */
     public static function log(array $line): void
     {
-        file_put_contents('php://stderr', json_encode($line) . "\n");
+        file_put_contents('php://stderr', json_encode($line, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
     }
 
     /**
-     * @param array{kind?: string, env?: string, header?: string} $auth
+     * @param array{kind: string, env: string, header: string}|null $auth
      * @return list<string>
      */
-    private static function headers(array $auth): array
+    private static function headers(?array $auth): array
     {
         $headers = ['Content-Type: application/json', 'Accept: application/json'];
         if (self::$key !== null) {
             $headers[] = 'Idempotency-Key: ' . self::$key;
         }
-        $kind = $auth['kind'] ?? null;
-        if ($kind === null) {
-            return $headers;
-        }
-        $secret = (string) getenv((string) ($auth['env'] ?? ''));
-        if ($secret === '') {
-            self::log(['externalCall' => 'auth', 'warning' => ($auth['env'] ?? '') . ' is not set, sending without credentials']);
+        if ($auth !== null) {
+            $secret = self::env($auth['env']);
+            $headers[] = match ($auth['kind']) {
+                'bearer' => 'Authorization: Bearer ' . $secret,
+                'basic' => 'Authorization: Basic ' . base64_encode($secret),
+                default => $auth['header'] . ': ' . $secret,
+            };
         }
 
-        return [...$headers, ...match ($kind) {
-            'bearer' => ['Authorization: Bearer ' . $secret],
-            'basic' => ['Authorization: Basic ' . base64_encode($secret)],
-            'header' => [($auth['header'] ?? 'X-Api-Key') . ': ' . $secret],
-            default => [],
-        }];
+        return $headers;
     }
 }

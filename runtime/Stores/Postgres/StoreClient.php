@@ -6,6 +6,9 @@ namespace App\Shared\EventStore;
 
 use App\Shared\ConcurrencyViolation;
 use App\Shared\SubjectNotPristine;
+use App\Shared\Subscription\Failure;
+use App\Shared\Subscription\FailureKind;
+use App\Shared\Subscription\StoreFailure;
 
 /**
  * One process's line to the container's store server: a call and its answer as length-prefixed JSON. The
@@ -27,9 +30,23 @@ final class StoreClient
         $socket = $this->socket();
         try {
             self::write($socket, pack('N', strlen($frame)) . $frame);
-            stream_set_timeout($socket, intdiv($deadlineMs, 1000) + 1, ($deadlineMs % 1000) * 1000);
+        } catch (\Throwable $e) {
+            $this->close();
+
+            throw $e;
+        }
+
+        return $this->answer($deadlineMs + 1_000);
+    }
+
+    private function answer(int $waitMs): mixed
+    {
+        $socket = $this->socket();
+        try {
+            stream_set_timeout($socket, intdiv($waitMs, 1000), ($waitMs % 1000) * 1000);
             $length = unpack('N', self::read($socket, 4));
-            $answer = json_decode(self::read($socket, (int) ($length === false ? 0 : $length[1])), true, 512, JSON_THROW_ON_ERROR);
+            // an empty object stays one: the data of an event may be empty
+            $answer = Json::decode(self::read($socket, (int) ($length === false ? 0 : $length[1])));
         } catch (\Throwable $e) {
             $this->close();
 
@@ -40,6 +57,28 @@ final class StoreClient
         }
 
         throw self::failure(is_array($answer) ? (array) ($answer['error'] ?? []) : []);
+    }
+
+    /**
+     * Sends a call now and reads its answer later, bounded from now, on a connection of its own.
+     *
+     * @param list<mixed> $args
+     * @return \Closure(): mixed
+     */
+    public static function start(string $path, string $op, array $args, int $deadlineMs): \Closure
+    {
+        $until = microtime(true) + $deadlineMs / 1000;
+        $client = new self($path);
+        $frame = json_encode([$op, $args], JSON_THROW_ON_ERROR);
+        self::write($client->socket(), pack('N', strlen($frame)) . $frame);
+
+        return static function () use ($client, $until): mixed {
+            try {
+                return $client->answer(max(1, (int) round(($until - microtime(true)) * 1000)));
+            } finally {
+                $client->close();
+            }
+        };
     }
 
     public function close(): void
@@ -62,26 +101,22 @@ final class StoreClient
         return match ($error['kind'] ?? null) {
             'conflict' => new ConcurrencyViolation((string) ($error['subject'] ?? '')),
             'pristine' => new SubjectNotPristine((string) ($error['subject'] ?? '')),
-            'timeout' => new ReadTimeout($message),
-            'sql' => new \PDOException($message),
-            default => new \RuntimeException($message),
+            default => new StoreFailure(FailureKind::tryFrom((string) ($error['kind'] ?? '')) ?? FailureKind::Fatal, $message, (string) ($error['state'] ?? '')),
         };
     }
 
     /**
      * What a client reads back of a failure in the server.
      *
-     * @return array{kind: string, message: string, subject?: string}
+     * @return array{kind: string, message: string, subject?: string, state?: string}
      */
     public static function described(\Throwable $e): array
     {
         return match (true) {
             $e instanceof ConcurrencyViolation => ['kind' => 'conflict', 'message' => $e->getMessage(), 'subject' => $e->subject],
             $e instanceof SubjectNotPristine => ['kind' => 'pristine', 'message' => $e->getMessage(), 'subject' => $e->subject],
-            $e instanceof ReadTimeout => ['kind' => 'timeout', 'message' => $e->getMessage()],
-            $e instanceof \PDOException => ['kind' => 'sql', 'message' => $e->getMessage()],
-            // the class stays in the text, so the classifier reads a lost connection as one
-            default => ['kind' => 'error', 'message' => $e::class . ': ' . $e->getMessage()],
+            $e instanceof StoreFailure => ['kind' => $e->kind->value, 'message' => $e->getMessage(), 'state' => $e->state],
+            default => ['kind' => Failure::reading($e)[0]->value, 'message' => Failure::reading($e)[1]],
         };
     }
 
@@ -93,7 +128,7 @@ final class StoreClient
         }
         $socket = @stream_socket_client('unix://' . $this->path, $code, $reason, StoreConnection::PG_CONNECT_TIMEOUT_MS / 1000);
         if ($socket === false) {
-            throw new \PDOException(sprintf('SQLSTATE[08001]: the event store server at %s does not answer: %s', $this->path, $reason));
+            throw StoreFailure::unreachable(sprintf('the event store server at %s does not answer: %s', $this->path, $reason), '08001');
         }
 
         return $this->socket = $socket;
@@ -105,7 +140,7 @@ final class StoreClient
         while ($bytes !== '') {
             $written = @fwrite($socket, $bytes);
             if ($written === false || $written === 0) {
-                throw new \PDOException('SQLSTATE[08006]: the event store server closed the connection');
+                throw StoreFailure::unreachable('the event store server closed the connection', '08006');
             }
             $bytes = substr($bytes, $written);
         }
@@ -118,10 +153,10 @@ final class StoreClient
         while (strlen($bytes) < $length) {
             $chunk = @fread($socket, $length - strlen($bytes));
             if (stream_get_meta_data($socket)['timed_out']) {
-                throw new ReadTimeout('the event store server gave no answer in time');
+                throw SqlFailure::timeout('the event store server gave no answer in time');
             }
             if ($chunk === false || ($chunk === '' && feof($socket))) {
-                throw new \PDOException('SQLSTATE[08006]: the event store server closed the connection');
+                throw StoreFailure::unreachable('the event store server closed the connection', '08006');
             }
             $bytes .= $chunk;
         }

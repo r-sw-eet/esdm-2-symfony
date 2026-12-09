@@ -6,6 +6,7 @@ namespace Esdm\Generator\Adapter\Common;
 
 use Esdm\Generator\Adapter\GeneratedProject;
 use Esdm\Generator\Adapter\Symfony\StoreSeam;
+use Esdm\Generator\Adapter\Symfony\SymfonyAdapter;
 use Esdm\Generator\Model\Model;
 use Esdm\Generator\Support\Str;
 use Esdm\Generator\Support\Version;
@@ -21,31 +22,31 @@ final class Modules
     /** Fixed modules: the files that hold them (patterns over app-relative paths) and their functions. */
     private const FIXED = [
         'store' => [
-            'files' => ['#^src/Shared/EventStore/(EventStore|EventStream|StoreConnection|DeadlineConnection|ReadTimeout|Sql|PdoSql|PooledSql|ExecutorSql|StoreClient|StoreServer|StoreServerCommand|AppendQueue)\.php$#'],
+            'files' => ['#^src/Shared/EventStore/(EventStore|EventStream|StoreConnection|DeadlineConnection|SqlFailure|Exchange|Schema|HashChain|Sql|PooledSql|ExecutorSql|StoreClient|StoreServer|StoreServerCommand|AppendQueue)\.php$#'],
             'functions' => ['load', 'append', 'observe', 'head', 'query', 'probe', 'recent', 'classify'],
         ],
         'write' => [
-            'files' => ['#^src/Shared/EventStore/Write\.php$#'],
+            'files' => ['#^src/Shared/EventStore/(Write|EventSchema|EventTooLarge|SchemaMismatch|Fields|Json)\.php$#', '#^src/Shared/Command/.+\.php$#'],
             'functions' => ['create', 'mutate', 'mutate_checked', 'backoff', 'assert_safe_id', 'minted_id', 'replayed'],
         ],
         'errors' => [
-            'files' => ['#^src/Shared/(Errors|[A-Za-z]+Violation|IllegalTransition|SubjectNotPristine|MalformedSubject)\.php$#'],
+            'files' => ['#^src/Shared/(Errors|[A-Za-z]+Violation|IllegalTransition|SubjectNotPristine|MalformedSubject|InvalidId)\.php$#', '#^src/Shared/Http/InvalidInput\.php$#'],
             'functions' => ['subject_not_pristine', 'concurrency_conflict', 'concurrent_write', 'illegal_transition', 'guard_violation', 'invariant_violation', 'invalid_id', 'invalid_input', 'is_transient', 'is_refusal', 'is_misconfigured', 'to_http'],
         ],
         'failure' => [
-            'files' => ['#^src/Shared/Subscription/(Failure|FailureKind|FailureRule|TransientFailure)\.php$#'],
+            'files' => ['#^src/Shared/Subscription/(Failure|FailureKind|StoreFailure|TlsHandshake|TransientFailure|Runner)\.php$#'],
             'functions' => ['classify', 'delay', 'handle_or_halt', 'value_or_halt', 'read_or_halt'],
         ],
         'registry' => [
-            'files' => ['#^src/Shared/Subscription/(Registry|StatusStore|MongoSubscriptions|SubscriptionState)\.php$#'],
+            'files' => ['#^src/Shared/Subscription/(Registry|MongoSubscriptions|SubscriptionState)\.php$#', '#^src/Shared/Ops/StatusBoard\.php$#', '#^src/Shared/Process/Instances\.php$#'],
             'functions' => ['register', 'retrying', 'passed', 'failed', 'halt', 'halt_process', 'retry', 'skip', 'statuses', 'halted', 'halted_processes', 'degraded'],
         ],
         'cursor' => [
-            'files' => ['#^src/Shared/Subscription/(Cursors|MongoSubscriptions)\.php$#'],
+            'files' => ['#^src/Shared/Subscription/MongoSubscriptions\.php$#'],
             'functions' => ['load', 'save', 'ensure', 'carry_over'],
         ],
         'subscription' => [
-            'files' => ['#^src/Shared/Subscription/(Fanout|Window|Lanes|LaneStatus|Budget)\.php$#', '#^src/Shared/Console/ObserveCommand\.php$#'],
+            'files' => ['#^src/Shared/Subscription/(Runner|Subscription|Progress|Window|Pool|Feed|Job|Again)\.php$#', '#^src/Shared/Console/ObserveCommand\.php$#'],
             'functions' => ['run', 'window.admit', 'window.done', 'lanes.queue'],
         ],
         'reaction' => [
@@ -57,11 +58,11 @@ final class Modules
             'functions' => ['key', 'on_event', 'on_timer', 'outbox_id', 'handle', 'commit', 'dispatch', 'tick', 'park', 'retry_instance', 'skip_instance', 'halted_instances'],
         ],
         'rows' => [
-            'files' => ['#^src/Shared/Rows/Rows\.php$#', '#^src/Shared/Query/(RowSource|PageSource|SearchSource|SlimSource)\.php$#', '#^src/[A-Za-z]+/ReadModel/[A-Za-z]+Finder\.php$#'],
+            'files' => ['#^src/Shared/Rows/.+\.php$#'],
             'functions' => ['upsert', 'delete', 'find', 'page', 'distinct', 'candidates', 'ensure_indexes'],
         ],
         'query' => [
-            'files' => ['#^src/Shared/Query/(QueryEngine|QueryString|Text|StoreFilter|SlimCandidate|BadQuery|Vocabulary)\.php$#', '#^src/[A-Za-z]+/Query/.+\.php$#'],
+            'files' => ['#^src/Shared/Query/(QueryEngine|QueryString|Text|BadQuery|Vocabulary)\.php$#', '#^src/[A-Za-z]+/Query/.+\.php$#'],
             'functions' => ['parse_params', 'run', 'reindex', 'words', 'sort_copy', 'stem', 'osa_distance', 'distance_m'],
         ],
         'boundary' => [
@@ -93,7 +94,7 @@ final class Modules
         $concerns = [
             'boundary' => $model->boundaries !== [],
             'process' => $model->processManagers !== [],
-            'external' => (array) ($model->externalSystems['catalog'] ?? []) !== [],
+            'external' => $model->externalSystems['catalog'] !== [],
             'search' => false,
         ];
         $aggregates = [];
@@ -106,7 +107,7 @@ final class Modules
             $ctx = Str::studly($context->name);
             foreach ($context->aggregates as $aggregate) {
                 $agg = Str::studly($aggregate->name);
-                $commands = array_values(array_map(static fn ($c): string => $c->name, $aggregate->commands));
+                $commands = array_map(static fn ($c): string => $c->name, $aggregate->commands);
                 $aggregates[] = ['name' => $aggregate->name, 'commands' => $commands];
                 $functions = ['evolve', 'fold', 'admit', 'subject'];
                 foreach ($commands as $command) {
@@ -137,7 +138,7 @@ final class Modules
         foreach ($model->policies as $policy) {
             if (in_array($policy->name, $policies, true)) {
                 $modules['policy.' . $policy->name] = [
-                    'patterns' => ['#^src/' . Str::studly($policy->emitContext) . '/Policy/' . Str::studly($policy->name) . 'Policy\.php$#'],
+                    'patterns' => ['#^src/' . Str::studly(SymfonyAdapter::policyContext($policy)) . '/Policy/' . Str::studly($policy->name) . 'Policy\.php$#'],
                     'functions' => ['key_' . self::snake($policy->name), 'on_' . self::snake($policy->name)],
                 ];
             }
@@ -193,7 +194,7 @@ final class Modules
             'roles' => ['api', 'worker', 'all'],
             'services' => ['eventstore', 'readstore', 'api', 'worker'],
             'ops' => ['status', 'retry', 'skip', 'retry-instance', 'skip-instance'],
-            'healthStatus' => ['httpApi', 'eventStore', 'readStore', 'subscriptions', 'processes'],
+            'healthStatus' => ['httpApi', 'eventStore', 'readStore', 'subscriptions', 'processes', 'worker'],
         ];
 
         $document = [
@@ -210,10 +211,10 @@ final class Modules
                 'aggregates' => $aggregates,
                 'readModels' => $readModels,
                 'policies' => $policies,
-                'processManagers' => array_values(array_map(static fn ($pm): string => $pm->name, $model->processManagers)),
-                'eventHandlers' => array_values($handlers),
-                'boundaries' => array_values(array_map(static fn ($b): string => $b->name, $model->boundaries)),
-                'externalSystems' => array_values(array_map('strval', array_keys((array) ($model->externalSystems['catalog'] ?? [])))),
+                'processManagers' => array_map(static fn ($pm): string => $pm->name, $model->processManagers),
+                'eventHandlers' => $handlers,
+                'boundaries' => array_map(static fn ($b): string => $b->name, $model->boundaries),
+                'externalSystems' => array_map('strval', array_keys($model->externalSystems['catalog'])),
             ],
             'modules' => $out,
             'names' => $names,

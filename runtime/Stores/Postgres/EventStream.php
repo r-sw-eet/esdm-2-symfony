@@ -11,8 +11,12 @@ namespace App\Shared\EventStore;
  */
 final class EventStream
 {
+    /** The notification wakes a feed; this read is the fallback. */
+    public const POLL_INTERVAL_MS = 2_000;
+
     private ?string $root = null;
     private int $cursor = -1;
+    private float $readAt = 0.0;
 
     public function __construct(private readonly EventStore $store)
     {
@@ -23,6 +27,7 @@ final class EventStream
     {
         $this->root = $subject;
         $this->cursor = $after;
+        $this->readAt = 0.0;
     }
 
     /**
@@ -35,20 +40,41 @@ final class EventStream
         if ($this->root === null) {
             throw new \RuntimeException('The stream is not open');
         }
-        $events = $this->store->after($this->cursor, $max, $this->root);
-        if ($events === []) {
-            $this->store->wait($waitMs);
-            $events = $this->store->after($this->cursor, $max, $this->root);
-        }
-        if ($events !== []) {
-            $this->cursor = (int) $events[count($events) - 1]['id'];
-        }
+        $until = self::now() + $waitMs;
+        while (true) {
+            if (self::now() >= $this->readAt) {
+                $events = $this->store->after($this->cursor, $max, $this->root);
+                if ($events !== []) {
+                    $this->cursor = (int) $events[count($events) - 1]['id'];
 
-        return $events;
+                    return $events;
+                }
+                $this->readAt = self::now() + self::POLL_INTERVAL_MS;
+            }
+            $wait = min($until, $this->readAt) - self::now();
+            if ($wait <= 0) {
+                return [];
+            }
+            if ($this->store->wait((int) ceil($wait))) {
+                $this->readAt = 0.0;
+            }
+        }
+    }
+
+    /** Whether the store takes the stream: every wait for events reads it. */
+    public function answers(): bool
+    {
+        return $this->root !== null;
     }
 
     public function close(): void
     {
         $this->root = null;
+        $this->store->closeReaders();
+    }
+
+    private static function now(): float
+    {
+        return hrtime(true) / 1e6;
     }
 }

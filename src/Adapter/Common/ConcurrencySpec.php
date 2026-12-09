@@ -26,6 +26,12 @@ final class ConcurrencySpec
                     parent::__construct($message ?? sprintf('conflicting write on "%s"', $subject), 0, $previous);
                 }
 
+                /** What did not hold goes into the log only; the caller gets the answer after the last lost race. */
+                public static function broken(string $subject, string $precondition, ?\Throwable $previous = null): self
+                {
+                    return new self($subject, $previous, null, sprintf('conflicting write on "%s": %s', $subject, $precondition));
+                }
+
                 /** The answer after the last lost race; a client retries it. */
                 public static function lostRaces(string $command, string $subject, int $attempts, ?\Throwable $previous = null): self
                 {

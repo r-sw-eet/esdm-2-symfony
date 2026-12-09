@@ -10,14 +10,16 @@ use Esdm\Generator\Adapter\Common\ConcurrencySpec;
 use Esdm\Generator\Adapter\Common\ExternalSpec;
 use Esdm\Generator\Adapter\Common\FrankenPhp;
 use Esdm\Generator\Adapter\Common\Processes;
-use Esdm\Generator\Adapter\Common\ProcessSpec;
 use Esdm\Generator\Adapter\Common\QuerySpec;
 use Esdm\Generator\Adapter\Common\Runtime;
 use Esdm\Generator\Adapter\Common\Modules;
 use Esdm\Generator\Adapter\GeneratedProject;
 use Esdm\Generator\Feel\Feel;
+use Esdm\Generator\Feel\FeelException;
 use Esdm\Generator\Feel\Mapping;
+use Esdm\Generator\Feel\Type;
 use Esdm\Generator\Model\Aggregate;
+use Esdm\Generator\Model\Boundary;
 use Esdm\Generator\Model\BoundedContext;
 use Esdm\Generator\Model\Command;
 use Esdm\Generator\Model\Event;
@@ -25,10 +27,20 @@ use Esdm\Generator\Model\EventExample;
 use Esdm\Generator\Model\Field;
 use Esdm\Generator\Model\Lifecycle;
 use Esdm\Generator\Model\Model;
+use Esdm\Generator\Model\Policy;
+use Esdm\Generator\Model\ProcessManager;
+use Esdm\Generator\Model\Projection;
 use Esdm\Generator\Model\Query;
 use Esdm\Generator\Model\ReadModel;
 use Esdm\Generator\Model\Scenario;
+use Esdm\Generator\Model\Schema;
+use Esdm\Generator\Rules\AggregateRules;
+use Esdm\Generator\Rules\Boundaries as BoundaryRules;
+use Esdm\Generator\Rules\Policies;
+use Esdm\Generator\Rules\ValueRules;
+use Esdm\Generator\Rules\Wiring;
 use Esdm\Generator\Support\Str;
+use App\Shared\Values\Values;
 
 /**
  * Emits a runnable, dockerized Symfony application that implements the ESDM model with CQRS and
@@ -47,9 +59,6 @@ class SymfonyAdapter implements Adapter
 
     private string $namespace = 'App';
     private ?Model $model = null;
-
-    /** @var array{outbound: array<string, array<string, mixed>>, inbound: array<string, array<string, mixed>>} */
-    private array $wiring = ['outbound' => [], 'inbound' => []];
 
     public function __construct(private readonly StoreSeam $seam)
     {
@@ -79,7 +88,6 @@ class SymfonyAdapter implements Adapter
         $project = new GeneratedProject();
         $this->namespace = $namespace;
         $this->model = $model;
-        $this->wiring = $options['wiring'] ?? ['outbound' => [], 'inbound' => []];
 
         foreach ($model->boundedContexts as $context) {
             foreach ($context->aggregates as $aggregate) {
@@ -91,7 +99,6 @@ class SymfonyAdapter implements Adapter
             }
             foreach ($context->readModels as $readModel) {
                 $this->emitProjector($project, $namespace, $context, $readModel);
-                $this->emitFinder($project, $namespace, $context, $readModel);
             }
             if ($context->aggregates !== [] || $context->readModels !== []) {
                 $this->emitController($project, $namespace, $context);
@@ -99,10 +106,14 @@ class SymfonyAdapter implements Adapter
             QuerySpec::emit($project, $namespace, $context);
         }
         // the read side ports belong to every app (1001 M13, M14), with read models or not yet
+        Runtime::add($project, $namespace, 'Shared/Feel');
+        Runtime::add($project, $namespace, 'Shared/Values');
         Runtime::add($project, $namespace, 'Shared/Query');
         Runtime::add($project, $namespace, 'Shared/Rows');
+        Runtime::add($project, $namespace, 'Shared/Command');
         Runtime::add($project, $namespace, 'Shared/Http');
         Runtime::add($project, $namespace, 'Shared/EventStore');
+        Runtime::add($project, $namespace, 'Shared/Values');
         // the store's own EventStore, EventStream and StoreConnection, under one name on both stores
         Runtime::add($project, $namespace, $this->seam->runtimeDirectory(), 'Shared/EventStore');
         Runtime::add($project, $namespace, 'Shared/Subscription');
@@ -112,10 +123,12 @@ class SymfonyAdapter implements Adapter
 
         Boundaries::emit($project, $namespace, $model);
         $this->emitPolicies($project, $namespace, $model);
-        $handlers = ExternalSpec::emit($project, $namespace, $model, $this->wiring);
-        $managers = Processes::emit($project, $namespace, $model, $handlers);
-        $this->emitObserveWorker($project, $namespace, $model);
+        $handlers = ExternalSpec::emit($project, $namespace, $model);
+        $managers = Processes::emit($project, $namespace, $model);
+        $this->emitObserveWorker($project, $namespace, $model, $handlers);
         $this->emitWorker($project, $namespace, $model, $managers, $handlers);
+        $this->emitCommandRouter($project, $namespace, $model);
+        $this->emitReadTables($project, $namespace, $model);
         $this->emitTests($project, $namespace, $model);
         $this->emitDevEndpoint($project, $namespace, $model, $options);
         $this->emitSkeleton($project, $namespace, $appName, $model, $source);
@@ -164,8 +177,18 @@ class SymfonyAdapter implements Adapter
             'final class ' . $class,
             '{',
         ];
+        $objects = [];
         foreach ($aggregate->nonIdentityState() as $field) {
-            $lines[] = '    public ' . Types::nullablePhpType($field) . ' $' . Str::camel($field->name) . ' = null;';
+            // the status belongs to the state machine
+            if ($field->name === 'status' && $aggregate->stateMachine !== null) {
+                continue;
+            }
+            $default = Types::defaultLiteral($field);
+            $open = str_contains($default, '(object)');
+            $lines[] = '    public ' . Types::nullablePhpType($field) . ' $' . Str::camel($field->name) . ' = ' . ($open ? 'null' : $default) . ';';
+            if ($open) {
+                $objects[] = '        $this->' . Str::camel($field->name) . ' = ' . $default . ';';
+            }
         }
         if ($aggregate->stateMachine !== null) {
             $lines[] = '    public ?string $status = null;';
@@ -173,6 +196,7 @@ class SymfonyAdapter implements Adapter
         $lines[] = '';
         $lines[] = '    public function __construct(public readonly string $' . $idProp . ')';
         $lines[] = '    {';
+        array_push($lines, ...$objects);
         $lines[] = '    }';
         $lines[] = '';
         $lines[] = '    /** @param array<string, mixed> $data */';
@@ -192,7 +216,7 @@ class SymfonyAdapter implements Adapter
 
         $project->add(
             'src/' . $ctx . '/Domain/' . $class . '.php',
-            $this->phpFile($ns . '\\' . $ctx . '\\Domain', [$ns . '\\' . $ctx . '\\Domain\\Event\\' . $eventsClass], $lines),
+            $this->phpFile($ns . '\\' . $ctx . '\\Domain', [$ns . '\\' . $ctx . '\\Domain\\Event\\' . $eventsClass, $ns . '\\Shared\\EventStore\\Fields'], $lines),
         );
     }
 
@@ -200,21 +224,14 @@ class SymfonyAdapter implements Adapter
     private function stateAssignments(Aggregate $aggregate, Event $event): array
     {
         $out = [];
-        if ($event->lifecycle === Lifecycle::Create) {
-            foreach ($aggregate->nonIdentityState() as $field) {
-                $prop = Str::camel($field->name);
-                $out[] = $event->data->has($field->name)
-                    ? '$this->' . $prop . ' = ' . Types::payloadCast($field, '$data[' . $this->q($prop) . ']') . ';'
-                    : '$this->' . $prop . ' = ' . Types::defaultLiteral($field) . ';';
+        foreach ($event->lifecycle === Lifecycle::Delete ? [] : $event->data as $field) {
+            if ($field->name === $aggregate->identityField || !$aggregate->state->has($field->name) || ($field->name === 'status' && $aggregate->stateMachine !== null)) {
+                continue;
             }
-        } elseif ($event->lifecycle !== Lifecycle::Delete) {
-            foreach ($event->data as $field) {
-                if ($field->name === $aggregate->identityField || !$aggregate->state->has($field->name)) {
-                    continue;
-                }
-                $prop = Str::camel($field->name);
-                $out[] = '$this->' . $prop . ' = ' . Types::payloadCast($field, '$data[' . $this->q($prop) . ']') . ';';
-            }
+            $prop = Str::camel($field->name);
+            // an absent field is not stated, so the state keeps what it has
+            $absent = $event->lifecycle === Lifecycle::Create && $field->hasDefault ? Types::defaultLiteral($field) : '$this->' . $prop;
+            $out[] = '$this->' . $prop . ' = Fields::value($data, ' . $this->q($prop) . ', ' . $absent . ');';
         }
 
         if ($aggregate->stateMachine !== null) {
@@ -241,19 +258,24 @@ class SymfonyAdapter implements Adapter
 
         $uses = [
             $ns . '\\Shared\\EventStore\\DomainEvent',
+            $ns . '\\Shared\\EventStore\\Fields',
             $domainNs . '\\Event\\' . $eventsClass,
         ];
         foreach ($aggregate->commands as $command) {
             $uses[] = $domainNs . '\\Command\\' . Str::studly($command->name);
         }
         $uses[] = $ns . '\\Shared\\IllegalTransition';
-        if ($aggregate->stateMachine !== null) {
-            foreach ($aggregate->commands as $command) {
-                if ($this->commandGuard($aggregate, $command)['feelPhp'] !== null) {
-                    $uses[] = $ns . '\\Shared\\GuardViolation';
-                    break;
-                }
+        foreach ($aggregate->stateMachine === null ? [] : $aggregate->commands as $command) {
+            if ($this->commandGuard($aggregate, $command)['feelPhp'] !== null) {
+                $uses[] = $ns . '\\Shared\\Feel\\Feel';
+                $uses[] = $ns . '\\Shared\\GuardViolation';
+                break;
             }
+        }
+        $invariants = AggregateRules::invariants($aggregate);
+        if ($invariants !== []) {
+            $uses[] = $ns . '\\Shared\\Feel\\Feel';
+            $uses[] = $ns . '\\Shared\\InvariantViolation';
         }
 
         $lines = [
@@ -267,15 +289,11 @@ class SymfonyAdapter implements Adapter
 
         $first = true;
         foreach ($aggregate->commands as $command) {
-            $event = $aggregate->event((string) $command->primaryEvent());
-            if ($event === null) {
-                continue;
-            }
             if (!$first) {
                 $lines[] = '';
             }
             $first = false;
-            $lines = array_merge($lines, $this->deciderMethod($aggregate, $command, $event, $class, $eventsClass));
+            $lines = array_merge($lines, $this->deciderMethod($aggregate, $command, $class, $eventsClass));
         }
 
         $lines[] = '';
@@ -286,25 +304,67 @@ class SymfonyAdapter implements Adapter
         $lines[] = '            throw new IllegalTransition($command, ($status ?? \'\') === \'\' ? \'undefined\' : $status);';
         $lines[] = '        }';
         $lines[] = '    }';
+        if ($invariants !== []) {
+            array_push($lines, '', ...$this->invariantMethods($class . 'State', $invariants));
+        }
         $lines[] = '}';
 
         $project->add('src/' . $ctx . '/Domain/' . $class . '.php', $this->phpFile($domainNs, $uses, $lines));
     }
 
+    /**
+     * @param list<array{name: string, node: array<string, mixed>}> $invariants
+     * @return list<string>
+     */
+    private function invariantMethods(string $stateClass, array $invariants): array
+    {
+        $checks = [];
+        foreach ($invariants as ['name' => $name, 'node' => $node]) {
+            $checks[] = '        if (!' . Feel::predicate($node, self::stateField(...)) . ') {';
+            $checks[] = '            yield ' . $this->q($name) . ';';
+            $checks[] = '        }';
+        }
+
+        return [
+            '    /**',
+            '     * The invariants judge the state after the events; one the command may break is judged only if it held before them.',
+            '     *',
+            '     * @param list<DomainEvent> $events',
+            '     * @param list<string> $allowed',
+            '     */',
+            '    private static function keepInvariants(string $command, ' . $stateClass . ' $state, array $events, array $allowed = []): void',
+            '    {',
+            '        $after = clone $state;',
+            '        foreach ($events as $event) {',
+            '            $after->evolve($event->type, $event->data);',
+            '        }',
+            '        $excused = $allowed === [] ? [] : array_intersect($allowed, iterator_to_array(self::broken($state), false));',
+            '        foreach (self::broken($after) as $name) {',
+            '            if (!in_array($name, $excused, true)) {',
+            '                throw new InvariantViolation($command, null, $name);',
+            '            }',
+            '        }',
+            '    }',
+            '',
+            '    /** @return \\Generator<int, string> the invariants that are not true, in the order of the model */',
+            '    private static function broken(' . $stateClass . ' $state): \\Generator',
+            '    {',
+            ...$checks,
+            '    }',
+        ];
+    }
+
     /** @return list<string> */
-    private function deciderMethod(Aggregate $aggregate, Command $command, Event $event, string $stateClassBase, string $eventsClass): array
+    private function deciderMethod(Aggregate $aggregate, Command $command, string $stateClassBase, string $eventsClass): array
     {
         $method = 'decide' . Str::studly($command->name);
         $cmdClass = Str::studly($command->name);
         $stateClass = $stateClassBase . 'State';
         $guard = $command->lifecycle === Lifecycle::Create
-            ? ['state' => [], 'feelPhp' => null, 'feelText' => null, 'usesToday' => false, 'usesNow' => false]
+            ? ['state' => null, 'feelPhp' => null, 'feelText' => null]
             : $this->commandGuard($aggregate, $command);
 
         $params = [$stateClass . ' $state', $cmdClass . ' $command'];
-        foreach ($this->clockParams($guard) as $param) {
-            $params[] = $param;
-        }
 
         $lines = [
             '    /** @return list<DomainEvent> */',
@@ -312,11 +372,24 @@ class SymfonyAdapter implements Adapter
             '    {',
         ];
         $lines = array_merge($lines, $this->guardStatements($command, $guard));
-        $lines[] = '        return [new DomainEvent(' . $eventsClass . '::' . $this->eventConst($event) . ', [';
-        foreach ($this->eventData($aggregate, $command, $event) as $entry) {
-            $lines[] = '            ' . $entry;
+        // with its last event the aggregate and its rules end
+        $judged = AggregateRules::invariants($aggregate) !== [] && !BoundaryRules::deletes($aggregate, $command);
+        $lines[] = '        ' . ($judged ? '$events =' : 'return') . ' [';
+        foreach ($command->publishes as $name) {
+            $event = $aggregate->event($name) ?? throw new \LogicException('no event ' . $name);
+            $lines[] = '            new DomainEvent(' . $eventsClass . '::' . $this->eventConst($event) . ', [';
+            foreach ($this->eventData($aggregate, $command, $event) as $entry) {
+                $lines[] = '                ' . $entry;
+            }
+            $lines[] = '            ]),';
         }
-        $lines[] = '        ])];';
+        $lines[] = '        ];';
+        if ($judged) {
+            $allowed = $this->model === null ? [] : BoundaryRules::allowances($this->model, $aggregate, $command)['invariants'];
+            $lines[] = '        self::keepInvariants(' . $this->q($command->name) . ', $state, $events' . ($allowed === [] ? '' : ', ' . Types::phpLiteral($allowed)) . ');';
+            $lines[] = '';
+            $lines[] = '        return $events;';
+        }
         $lines[] = '    }';
 
         return $lines;
@@ -328,16 +401,25 @@ class SymfonyAdapter implements Adapter
         $out = [];
         $create = $command->lifecycle === Lifecycle::Create;
         $idProp = Str::camel($aggregate->identityField);
+        $keys = array_column($this->boundTo($command)->keys ?? [], null, 'name');
         foreach ($event->data as $field) {
-            $key = $this->q(Str::camel($field->name));
             $camel = Str::camel($field->name);
-            if ($field->name === $aggregate->identityField) {
+            $key = $this->q($camel);
+            $given = $command->data->field($field->name);
+            if (!$aggregate->free && $field->name === $aggregate->identityField) {
                 $out[] = $key . ' => $state->' . $idProp . ',';
-            } elseif ($command->data->has($field->name)) {
-                $out[] = $key . ' => $command->' . $camel . ',';
+            } elseif ($given !== null && $field->hasDefault && !$given->required && !$given->hasDefault) {
+                $out[] = $key . ' => Fields::value($command->data, ' . $this->q($field->name) . ', ' . Types::defaultLiteral($field) . '),';
+            } elseif ($given !== null) {
+                $out[] = '...Fields::stated($command->data, ' . $this->q($field->name) . ($camel === $field->name ? '' : ', ' . $key) . '),';
+            } elseif ($aggregate->free && isset($keys[$field->name])) {
+                $out[] = $key . ' => ' . $this->keyValue($keys[$field->name], $idProp) . ',';
             } elseif (!$create && $aggregate->state->has($field->name)) {
-                $out[] = $key . ' => $state->' . $camel . ' ?? ' . Types::defaultLiteral($field) . ',';
-            } else {
+                // a stream of an older model may lack what the state needs today; its commands still work
+                $out[] = $field->hasDefault || $field->required
+                    ? $key . ' => $state->' . $camel . ' ?? ' . ($field->hasDefault ? Types::defaultLiteral($field) : Types::emptyLiteral($field)) . ','
+                    : '...($state->' . $camel . ' === null ? [] : [' . $key . ' => $state->' . $camel . ']),';
+            } elseif ($field->hasDefault) {
                 $out[] = $key . ' => ' . Types::defaultLiteral($field) . ',';
             }
         }
@@ -345,66 +427,73 @@ class SymfonyAdapter implements Adapter
         return $out;
     }
 
+    private function boundTo(Command $command): ?Boundary
+    {
+        return $this->model === null ? null : BoundaryRules::boundaryOf($this->model, $command);
+    }
+
+    /** @param array{name: string, source: string, field: ?string, value: mixed, generator: ?string} $key a key of the boundary a command is bound to */
+    private function keyValue(array $key, string $idProp): string
+    {
+        return match ($key['source']) {
+            'command-payload' => '$command->data[' . $this->q((string) $key['field']) . '] ?? null',
+            'static' => Types::phpLiteral($key['value']),
+            default => $idProp === '' ? '$id' : '$state->' . $idProp,
+        };
+    }
+
     /**
      * A command's precondition: the states it is admissible from (0001) and an
      * optional compiled FEEL predicate (0002), bound to `$state->...`.
      *
-     * @return array{state: list<string>, feelPhp: ?string, feelText: ?string, usesToday: bool, usesNow: bool}
+     * @return array{state: ?list<string>, feelPhp: ?string, feelText: ?string}
      */
     private function commandGuard(Aggregate $aggregate, Command $command): array
     {
-        $result = ['state' => [], 'feelPhp' => null, 'feelText' => null, 'usesToday' => false, 'usesNow' => false];
+        $result = ['state' => null, 'feelPhp' => null, 'feelText' => null];
         if ($aggregate->stateMachine === null) {
             return $result;
         }
         $admit = $aggregate->stateMachine->admitFor($command->name);
-        if ($admit === null) {
-            return $result;
-        }
-
-        $result['state'] = $admit->from;
-        if ($admit->when !== null && $admit->when !== '') {
-            $compiled = Feel::compile(Feel::parse($admit->when), static fn (string $n): string => '$state->' . Str::camel($n));
-            $result['feelPhp'] = $compiled['php'];
+        $result['state'] = $aggregate->stateMachine->admissibleFrom($command->name);
+        if ($admit !== null && $admit->when !== null && $admit->when !== '') {
+            $result['feelPhp'] = self::guard($admit->when, $aggregate);
             $result['feelText'] = $admit->when;
-            $result['usesToday'] = $compiled['usesToday'];
-            $result['usesNow'] = $compiled['usesNow'];
         }
 
         return $result;
     }
 
-    /**
-     * @param array{usesToday: bool, usesNow: bool} $guard
-     * @return list<string>
-     */
-    private function clockParams(array $guard): array
+    /** A guard of the state machine (0002) as PHP over `$state`. */
+    public static function guard(string $rule, Aggregate $aggregate): string
     {
-        $params = [];
-        if ($guard['usesToday']) {
-            $params[] = 'string $today';
-        }
-        if ($guard['usesNow']) {
-            $params[] = 'string $now';
+        [$ast, $errors] = Feel::read($rule, Feel::stateScope($aggregate), 'predicate');
+        if ($ast === null || $errors !== []) {
+            throw new FeelException(sprintf('"%s": %s', $rule, implode(', ', $errors)));
         }
 
-        return $params;
+        return Feel::predicate($ast, self::stateField(...));
+    }
+
+    private static function stateField(string $name): string
+    {
+        return '$state->' . Str::camel($name);
     }
 
     /**
-     * @param array{state: list<string>, feelPhp: ?string, feelText: ?string} $guard
+     * @param array{state: ?list<string>, feelPhp: ?string, feelText: ?string} $guard
      * @return list<string>
      */
     private function guardStatements(Command $command, array $guard): array
     {
         $lines = [];
-        if ($guard['state'] !== []) {
+        if ($guard['state'] !== null) {
             $list = implode(', ', array_map(fn (string $s): string => $this->q($s), $guard['state']));
             $lines[] = '        self::admit(' . $this->q($command->name) . ', $state->status, [' . $list . ']);';
             $lines[] = '';
         }
         if ($guard['feelPhp'] !== null) {
-            $lines[] = '        if (!(' . $guard['feelPhp'] . ')) {';
+            $lines[] = '        if (!' . $guard['feelPhp'] . ') {';
             $lines[] = '            throw new GuardViolation(' . $this->q($command->name) . ', ' . $this->q((string) $guard['feelText']) . ');';
             $lines[] = '        }';
             $lines[] = '';
@@ -417,13 +506,12 @@ class SymfonyAdapter implements Adapter
      * The errors module (1001 M4): a constructor per error code, the predicates every other module
      * asks, and the one mapping of an error to its HTTP answer, which every controller uses.
      */
-    private function errorsModule(string $ns, bool $boundaries): string
+    private function errorsModule(string $ns): string
     {
         $lines = [
-            '/** The 0004 error envelope `{ error, message, details }` of every answer, and its codes. */',
+            '/** The 1003 error envelope `{ error, message, details }` of every answer, and its codes. */',
             'final class Errors',
             '{',
-            "    public const REFUSAL_HEADER = 'X-Command-Refused';",
             '',
             '    public static function subjectNotPristine(string $subject): SubjectNotPristine',
             '    {',
@@ -435,9 +523,9 @@ class SymfonyAdapter implements Adapter
             '        return ConcurrencyViolation::lostRaces($command, $subject, $attempts);',
             '    }',
             '',
-            '    public static function illegalTransition(string $command, string $from): IllegalTransition',
+            '    public static function illegalTransition(string $command, ?string $from): IllegalTransition',
             '    {',
-            '        return new IllegalTransition($command, $from);',
+            "        return new IllegalTransition(\$command, \$from ?? 'undefined');",
             '    }',
             '',
             '    public static function guardViolation(string $command, string $requirement): GuardViolation',
@@ -445,43 +533,73 @@ class SymfonyAdapter implements Adapter
             '        return new GuardViolation($command, $requirement);',
             '    }',
             '',
-            '    /** An id the store cannot hold names no aggregate: answered like an unknown one. */',
-            '    public static function invalidId(string $command): IllegalTransition',
+            '    public static function invalidId(): InvalidId',
             '    {',
-            "        return new IllegalTransition(\$command, 'undefined');",
+            '        return new InvalidId();',
+            '    }',
+            '',
+            '    public static function idTooLong(int $limit): InvalidId',
+            '    {',
+            "        return new InvalidId(sprintf('The id may have at most %d characters', \$limit));",
             '    }',
             '',
             '    /**',
-            '     * A body that is not a JSON object, or a field of the wrong type.',
+            '     * The fields of a command that are missing or mistyped, by their paths.',
             '     *',
-            '     * @return array{0: int, 1: array<string, mixed>}',
+            '     * @param list<array{path: list<string|int>, message: string}> $issues',
             '     */',
-            '    public static function invalidInput(string $command, ?string $field = null, ?string $type = null): array',
+            '    public static function invalidInput(array $issues): InvalidInput',
             '    {',
-            '        return [400, Payload::refusal($command, $field, $type)];',
+            "        \$named = array_map(static fn (array \$i): string => EventSchema::named(array_slice(\$i['path'], 1)) . ' ' . \$i['message'], \$issues);",
+            '',
+            "        return new InvalidInput(implode('; ', \$named), ['errorCode' => 'INVALID_INPUT', 'issues' => \$issues]);",
             '    }',
             '',
-            '    /** An event the command decided that its readers would refuse: the input was not what the model takes. */',
-            '    public static function schemaMismatch(string $command, SchemaMismatch $error): array',
+            '    /** A body that is empty or not JSON. */',
+            '    public static function invalidBody(): InvalidInput',
             '    {',
-            "        return [400, ['error' => 'INVALID_INPUT', 'message' => \$error->getMessage(), 'details' => ['errorCode' => 'SCHEMA_MISMATCH', 'command' => \$command, 'eventType' => \$error->eventType]]];",
+            "        return new InvalidInput('The body is not JSON', ['errorCode' => 'INVALID_BODY']);",
+            '    }',
+            '',
+            '    /** @return array{0: int, 1: array<string, mixed>} a webhook whose signature or token does not fit */',
+            '    public static function unauthorized(): array',
+            '    {',
+            "        return [401, ['error' => 'UNAUTHORIZED', 'message' => 'bad or missing token', 'details' => ['errorCode' => 'UNAUTHORIZED']]];",
+            '    }',
+            '',
+            '    public static function eventTooLarge(?\Throwable $previous = null): EventTooLarge',
+            '    {',
+            '        return new EventTooLarge($previous);',
+            '    }',
+            '',
+            '    public static function bodyTooLarge(): BodyTooLarge',
+            '    {',
+            '        return new BodyTooLarge();',
+            '    }',
+            '',
+            '    /** @return array{0: int, 1: array<string, mixed>} a path or a method the app does not have */',
+            '    public static function notFound(): array',
+            '    {',
+            "        return [404, ['error' => 'NOT_FOUND', 'message' => 'There is nothing at this path', 'details' => ['errorCode' => 'NOT_FOUND']]];",
+            '    }',
+            '',
+            '    /** @return array{0: int, 1: array<string, mixed>} nothing of the error goes out */',
+            '    public static function unexpected(): array',
+            '    {',
+            "        return [500, ['error' => 'INTERNAL_SERVER_ERROR', 'message' => 'Internal server error', 'details' => ['errorCode' => 'INTERNAL_SERVER_ERROR']]];",
+            '    }',
+            '',
+            '    public static function concurrentWrite(string $command, string $boundary, int $attempts): InvariantViolation',
+            '    {',
+            '        return new InvariantViolation($command, $boundary, null, $attempts);',
+            '    }',
+            '',
+            '    /** Of an aggregate when there is no boundary. */',
+            '    public static function invariantViolation(string $command, ?string $boundary, string $invariant): InvariantViolation',
+            '    {',
+            '        return new InvariantViolation($command, $boundary, $invariant);',
             '    }',
         ];
-        if ($boundaries) {
-            array_push(
-                $lines,
-                '',
-                '    public static function concurrentWrite(string $command, string $boundary): InvariantViolation',
-                '    {',
-                '        return new InvariantViolation($command, $boundary, null);',
-                '    }',
-                '',
-                '    public static function invariantViolation(string $command, string $boundary, string $invariant): InvariantViolation',
-                '    {',
-                '        return new InvariantViolation($command, $boundary, $invariant);',
-                '    }',
-            );
-        }
         array_push(
             $lines,
             '',
@@ -493,38 +611,44 @@ class SymfonyAdapter implements Adapter
             '    /** A domain refusal, the business rule saying no: final after one send (1002 section 6). */',
             '    public static function isRefusal(\\Throwable $error): bool',
             '    {',
-            '        return $error instanceof DomainViolation && Failure::isDomainRefusal($error);',
+            '        return $error instanceof DomainViolation && Failure::classify($error) === FailureKind::Refusal;',
             '    }',
             '',
             '    public static function isMisconfigured(\\Throwable $error): bool',
             '    {',
-            '        return Failure::isConfiguration($error);',
+            '        return Failure::isMisconfigured($error);',
             '    }',
             '',
             '    /**',
-            '     * The status, body and headers a refused command answers. A refusal of the command itself says so',
-            '     * in a header, since an invalid id answers like an unknown one.',
+            '     * The status and body of an error; one the family does not know says nothing of its cause.',
             '     *',
-            '     * @return array{0: int, 1: array<string, mixed>, 2: array<string, string>}',
+            '     * @return array{0: int, 1: array<string, mixed>}',
             '     */',
-            '    public static function toHttp(DomainViolation $error, string $command): array',
+            '    public static function toHttp(\\Throwable $error): array',
             '    {',
-            "        \$headers = self::isRefusal(\$error) || Failure::isTransient(\$error) ? [] : [self::REFUSAL_HEADER => 'command'];",
-            '        if ($error instanceof InvalidId) {',
-            "            return [400, ['error' => 'INVALID_INPUT', 'message' => \$error->getMessage(), 'details' => \$error->details()], \$headers];",
-            '        }',
-            '        if ($error instanceof MalformedSubject) {',
-            '            $error = self::invalidId($command);',
-            '        }',
+            "        \$body = static fn (string \$code, array \$details): array => ['error' => \$code, 'message' => \$error->getMessage(), 'details' => \$details];",
             '',
-            "        return [409, ['error' => 'CONFLICT', 'message' => \$error->getMessage(), 'details' => \$error->details()], \$headers];",
+            '        return match (true) {',
+            "            \$error instanceof InvalidInput => [400, \$body('INVALID_INPUT', \$error->details)],",
+            "            \$error instanceof BodyTooLarge, \$error instanceof EventTooLarge => [413, \$body('BODY_TOO_LARGE', ['errorCode' => 'BODY_TOO_LARGE'])],",
+            '            $error instanceof BadQuery => [400, $error->body()],',
+            "            \$error instanceof SchemaMismatch => [400, \$body('INVALID_INPUT', ['errorCode' => 'SCHEMA_MISMATCH'])],",
+            "            \$error instanceof InvalidId => [400, \$body('INVALID_INPUT', \$error->details())],",
+            "            \$error instanceof DomainViolation => [409, \$body('CONFLICT', \$error->details())],",
+            '            default => self::unexpected(),',
+            '        };',
             '    }',
             '}',
         );
         $uses = [
+            $ns . '\\Shared\\EventStore\\EventSchema',
+            $ns . '\\Shared\\EventStore\\EventTooLarge',
             $ns . '\\Shared\\EventStore\\SchemaMismatch',
-            $ns . '\\Shared\\Http\\Payload',
+            $ns . '\\Shared\\Http\\BodyTooLarge',
+            $ns . '\\Shared\\Http\\InvalidInput',
+            $ns . '\\Shared\\Query\\BadQuery',
             $ns . '\\Shared\\Subscription\\Failure',
+            $ns . '\\Shared\\Subscription\\FailureKind',
         ];
 
         return $this->phpFile($ns . '\\Shared', $uses, $lines);
@@ -539,20 +663,21 @@ class SymfonyAdapter implements Adapter
 
         foreach ($aggregate->commands as $command) {
             $class = Str::studly($command->name);
-            $params = [];
+            $shape = [];
             foreach ($command->data as $field) {
-                $params[] = '        public readonly ' . Types::scalarPhpType($field) . ' $' . Str::camel($field->name) . ',';
+                $type = !$aggregate->free && $field->name === $aggregate->identityField ? 'mixed' : Types::docType($field);
+                $shape[] = $field->name . ($field->required || $field->hasDefault ? ': ' : '?: ') . $type;
             }
 
             $lines = [
-                'final class ' . $class,
+                'final readonly class ' . $class,
                 '{',
-                '    public function __construct(',
+                '    /** @param array{' . implode(', ', $shape) . '} $data an optional field that is absent is not stated */',
+                '    public function __construct(public array $data)',
+                '    {',
+                '    }',
+                '}',
             ];
-            $lines = array_merge($lines, $params);
-            $lines[] = '    ) {';
-            $lines[] = '    }';
-            $lines[] = '}';
 
             $project->add(
                 'src/' . $ctx . '/Domain/Command/' . $class . '.php',
@@ -570,7 +695,6 @@ class SymfonyAdapter implements Adapter
         $domainNs = $ns . '\\' . $ctx . '\\Domain';
         $aggClass = Str::studly($aggregate->name);
         $stateClass = $aggClass . 'State';
-        $idProp = Str::camel($aggregate->identityField);
 
         $uses = [
             $domainNs . '\\' . $aggClass,
@@ -590,7 +714,6 @@ class SymfonyAdapter implements Adapter
         }
         if ($guarded) {
             $uses[] = $ns . '\\Shared\\Boundary\\Boundaries';
-            $uses[] = $ns . '\\Shared\\EventStore\\DomainEvent';
             $uses[] = $ns . '\\Shared\\EventStore\\BoundaryCondition';
         }
         $uses = array_values(array_unique($uses));
@@ -602,7 +725,7 @@ class SymfonyAdapter implements Adapter
             '',
             '    private readonly Write $write;',
             '',
-            '    public function __construct(private readonly EventStore $eventStore)',
+            '    public function __construct(' . ($guarded ? 'private readonly ' : '') . 'EventStore $eventStore)',
             '    {',
             '        $this->write = new Write($eventStore);',
             '    }',
@@ -610,12 +733,7 @@ class SymfonyAdapter implements Adapter
 
         foreach ($aggregate->commands as $command) {
             $lines[] = '';
-            $lines = array_merge($lines, $this->serviceMethod($aggregate, $command, $aggClass, $stateClass, $idProp));
-        }
-
-        if ($guarded) {
-            $lines[] = '';
-            $lines = array_merge($lines, $this->boundaryConditionsMethod());
+            $lines = array_merge($lines, $this->serviceMethod($aggregate, $command, $aggClass, $stateClass));
         }
 
         $lines[] = '';
@@ -642,47 +760,29 @@ class SymfonyAdapter implements Adapter
         );
     }
 
-    /** @return list<string> boundary classes checking this command (0007), as `\\Fqcn::class` */
+    /** @return list<Boundary> */
     private function boundariesOf(Aggregate $aggregate, Command $command): array
     {
-        if ($this->model === null) {
-            return [];
-        }
-
-        return array_map(static fn (string $c): string => '\\' . $c . '::class', Boundaries::forCommand($this->namespace, $this->model, $aggregate, $command));
+        return $this->model === null ? [] : Boundaries::forCommand($this->model, $aggregate, $command);
     }
 
-    /**
-     * 0007 §4 and §5: read position, read the instance through the store, check the invariants, then
-     * one precondition per instance that the store judges at the append.
-     *
-     * @return list<string>
-     */
-    private function boundaryConditionsMethod(): array
+    /** What judges the events of a command, as one condition for their append (0007 sections 4, 5 and 8). */
+    private function boundaryGuard(Aggregate $aggregate, Command $command): string
     {
-        return explode("\n", <<<'PHP'
-            /**
-             * @param list<class-string> $boundaries
-             * @param list<DomainEvent> $events
-             * @return list<BoundaryCondition> one precondition per instance the events touch
-             */
-            private function boundaryConditions(string $command, array $boundaries, array $events): array
-            {
-                $conditions = [];
-                foreach ($boundaries as $boundary) {
-                    $position = $this->eventStore->position();
-                    foreach (Boundaries::plan($boundary, $events) as $keys) {
-                        $broken = Boundaries::check($boundary, $keys, $this->eventStore->query($boundary, $keys), $events);
-                        if ($broken !== null) {
-                            throw Boundaries::refuse($command, $boundary, $broken);
-                        }
-                        $conditions[] = new BoundaryCondition($boundary, $keys, $position);
-                    }
-                }
+        $class = fn (Boundary $b): string => '\\' . Boundaries::className($this->namespace, $b) . '::class';
+        $boundaries = $this->boundariesOf($aggregate, $command);
+        $args = ['$this->eventStore', $this->q($command->name), '[' . implode(', ', array_map($class, $boundaries)) . ']', '$events'];
+        $own = $this->boundTo($command);
+        if ($own !== null && in_array($own, $boundaries, true)) {
+            $keys = array_map(fn (array $key): string => $this->q($key['name']) . ' => ' . $this->keyValue($key, ''), $own->keys);
+            $args[] = 'bound: [' . $class($own) . ', [' . implode(', ', $keys) . ']]';
+        }
+        $allowed = $this->model === null ? [] : BoundaryRules::allowances($this->model, $aggregate, $command)['boundaries'];
+        if ($allowed !== []) {
+            $args[] = 'allowed: ' . Types::phpLiteral($allowed);
+        }
 
-                return $conditions;
-            }
-        PHP);
+        return 'fn (array $events): ?BoundaryCondition => Boundaries::guard(' . implode(', ', $args) . ')';
     }
 
     /**
@@ -691,7 +791,7 @@ class SymfonyAdapter implements Adapter
      *
      * @return list<string>
      */
-    private function serviceMethod(Aggregate $aggregate, Command $command, string $aggClass, string $stateClass, string $idProp): array
+    private function serviceMethod(Aggregate $aggregate, Command $command, string $aggClass, string $stateClass): array
     {
         $method = 'run' . Str::studly($command->name);
         $decider = 'decide' . Str::studly($command->name);
@@ -700,44 +800,32 @@ class SymfonyAdapter implements Adapter
         $create = $command->lifecycle === Lifecycle::Create;
 
         $args = ['$state', '$command'];
-        if (!$create) {
-            // a guard using today()/now() needs the current date/time passed in
-            $guard = $this->commandGuard($aggregate, $command);
-            if ($guard['usesToday']) {
-                $args[] = "(new \\DateTimeImmutable())->format('Y-m-d')";
-            }
-            if ($guard['usesNow']) {
-                $args[] = "(new \\DateTimeImmutable())->format('Y-m-d\\TH:i:sP')";
-            }
-        }
         $decide = 'static fn (' . $stateClass . ' $state): array => ' . $aggClass . '::' . $decider . '(' . implode(', ', $args) . ')';
-        $id = $create ? '$id' : '$command->' . $idProp;
+        $id = '$id';
         $fold = 'static fn (array $events): ' . $stateClass . ' => self::fold(' . $id . ', $events)';
         $name = $this->q($command->name);
 
         $lines = [
-            '    public function ' . $method . '(' . $cmdClass . ' $command, string $correlationId, ?string $causation = null): ' . ($create ? 'string' : 'void'),
+            '    public function ' . $method . '(' . $cmdClass . ' $command, string $correlationId, ?string $causation = null): string',
             '    {',
         ];
-        if ($create) {
-            // a caller-assigned identity makes the create idempotent; an empty one falls back to minting
-            $lines[] = '        $id = ' . ($command->data->has($aggregate->identityField)
-                ? '$command->' . $idProp . " === '' ? Write::mintedId(\$causation) : \$command->" . $idProp
-                : 'Write::mintedId($causation)') . ';';
-            if ($command->data->has($aggregate->identityField)) {
-                $lines[] = '        Write::assertCallerId($id);';
-            }
+        $given = '$command->data[' . $this->q($aggregate->identityField) . ']';
+        if (!$create) {
+            $lines[] = '        $id = Write::subjectId(' . $given . ' ?? null);';
+        } elseif (!$aggregate->free && $command->data->has($aggregate->identityField)) {
+            // an id of the caller makes the create repeatable
+            $lines[] = '        $id = array_key_exists(' . $this->q($aggregate->identityField) . ', $command->data) ? Write::assertSafeId(' . $given . ') : Write::mintedId($causation);';
+        } else {
+            $lines[] = '        $id = Write::mintedId($causation);';
         }
         if ($boundaries !== []) {
-            $lines[] = '        $boundaries = [' . implode(', ', $boundaries) . '];';
             $lines[] = '        $this->write->mutateChecked(';
             $lines[] = '            ' . $name . ',';
             $lines[] = '            self::SUBJECT_ROOT,';
             $lines[] = '            ' . $id . ',';
             $lines[] = '            ' . $fold . ',';
             $lines[] = '            ' . $decide . ',';
-            $lines[] = '            fn (array $events): array => $this->boundaryConditions(' . $name . ', $boundaries, $events),';
-            $lines[] = '            static fn (): \\Throwable => Boundaries::refuse(' . $name . ', $boundaries[0], null),';
+            $lines[] = '            ' . $this->boundaryGuard($aggregate, $command) . ',';
             $lines[] = '            $correlationId,';
             $lines[] = '            $causation,';
             if ($create) {
@@ -745,14 +833,12 @@ class SymfonyAdapter implements Adapter
             }
             $lines[] = '        );';
         } elseif ($create) {
-            $lines[] = '        $this->write->create(self::subject($id), ' . $aggClass . '::' . $decider . '(new ' . $stateClass . '($id), $command), $correlationId, $causation);';
+            $lines[] = '        $this->write->create(self::subject($id), static fn (): array => ' . $aggClass . '::' . $decider . '(new ' . $stateClass . '($id), $command), $correlationId, $causation);';
         } else {
             $lines[] = '        $this->write->mutate(' . $name . ', self::SUBJECT_ROOT, ' . $id . ', ' . $fold . ', ' . $decide . ', $correlationId, $causation);';
         }
-        if ($create) {
-            $lines[] = '';
-            $lines[] = '        return $id;';
-        }
+        $lines[] = '';
+        $lines[] = '        return $id;';
         $lines[] = '    }';
 
         return $lines;
@@ -763,56 +849,48 @@ class SymfonyAdapter implements Adapter
     private function emitProjector(GeneratedProject $project, string $ns, BoundedContext $context, ReadModel $readModel): void
     {
         $ctx = Str::studly($context->name);
-        $rmNs = $ns . '\\' . $ctx . '\\ReadModel';
-        $class = Str::studly($readModel->name) . 'Projector';
+        $studly = Str::studly($readModel->name);
         $collection = 'rm_' . Str::snake($readModel->name);
-        $pk = $this->primaryKeyColumn($readModel);
         $events = $this->projectedEvents($context, $readModel);
-        $anchor = $this->anchorEvent($events);
-        $search = QuerySpec::indexedSearch($context, $readModel);
-        $indexes = ['            [[' . $this->q($pk) . ' => 1], [\'unique\' => true]],'];
-        foreach (array_keys(QuerySpec::indexedColumns($context, $readModel)) as $column) {
-            $indexes[] = '            [[' . $this->q($column) . ' => 1]],';
-        }
-        if ($search !== null) {
-            $indexes[] = '            [[\'_words\' => 1]],';
-            $indexes[] = '            [[\'_branch\' => 1]],';
-        }
-        $sorted = QuerySpec::sortCopyColumns($context, $readModel);
-        foreach (QuerySpec::storeOrders($context, $readModel) as $order) {
-            // one index per list order, so a page is read off the index instead of sorting every row
-            $keys = [];
-            foreach ($order as $o) {
-                $keys[$o['column']] ??= $this->q($o['column']) . ' => ' . ($o['desc'] ? '-1' : '1');
-            }
-            // the key alone is the unique index already
-            if (array_keys($keys) !== [$pk]) {
-                $indexes[] = '            [[' . implode(', ', $keys) . ']],';
-            }
-        }
+        $removes = array_filter($events, fn (Event $e): bool => !$this->insertsRow($e, $events) && $e->lifecycle === Lifecycle::Delete) !== [];
 
-        $uses = [
-            $ns . '\\Shared\\EventStore\\EventConsumer',
-            $ns . '\\Shared\\EventStore\\StoredEvent',
-            'MongoDB\\Collection',
-            'MongoDB\\Database',
-        ];
-        foreach ($this->eventsClassesOf($ns, $context, $events) as $use) {
-            $uses[] = $use;
+        $indexes = QuerySpec::indexes($context, $readModel);
+        $index = fn (array $keys): string => '[' . Types::phpLiteral($keys) . ($keys === $indexes[0] ? ", ['unique' => true]]" : ']');
+        $formerly = [];
+        foreach ($readModel->columns as $column) {
+            if (Str::snake($column->name) !== Str::camel($column->name)) {
+                $formerly[Str::snake($column->name)] = Str::camel($column->name);
+            }
         }
+        // the key leads
+        $columns = array_values(array_unique([Str::camel($readModel->key()), ...array_map(static fn (Field $f): string => Str::camel($f->name), $readModel->columns->fields)]));
 
         $lines = [
-            '/**',
-            ' * Projects events into the `' . $collection . '` MongoDB collection, in the worker role\'s lane',
-            ' * of this read model; `_position` is the last event id per row, so an event handled again changes nothing.',
-            ' */',
-            'final class ' . $class . ' implements EventConsumer',
+            '/** Projects events into the rows of `' . $collection . '`; an event handled again changes nothing. */',
+            'final class ' . $studly . 'Projector implements EventConsumer',
             '{',
-            '    private const COLLECTION = ' . $this->q($collection) . ';',
-            ...($search !== null ? ['    private const SEARCH = ' . QuerySpec::literal($search, 1) . ';'] : []),
+            '    private readonly ReadTable $table;',
             '',
-            '    public function __construct(private readonly Database $database)',
+            '    public function __construct(Database $database)',
             '    {',
+            '        $this->table = self::table($database);',
+            '    }',
+            '',
+            '    public static function table(Database $database): ReadTable',
+            '    {',
+            '        return new ReadTable(',
+            '            $database,',
+            '            name: ' . $this->q($collection) . ',',
+            '            subscription: ' . $this->q(self::subscriptionId('', $readModel->name)) . ',',
+            '            columns: ' . Types::phpLiteral($columns) . ',',
+            '            indexes: [',
+            ...array_map(static fn (array $keys): string => '                ' . $index($keys) . ',', $indexes),
+            '            ],',
+            '            sorted: ' . Types::phpLiteral(QuerySpec::sortCopyColumns($context, $readModel)) . ',',
+            '            search: ' . QuerySpec::literal(QuerySpec::indexedSearch($context, $readModel), 3) . ',',
+            '            removes: ' . ($removes ? 'true' : 'false') . ',',
+            '            formerly: ' . Types::phpLiteral($formerly) . ',',
+            '        );',
             '    }',
             '',
             '    public function subjectRoot(): string',
@@ -820,590 +898,119 @@ class SymfonyAdapter implements Adapter
             '        return ' . $this->q($this->projectionSubject($context, $readModel)) . ';',
             '    }',
             '',
-            '    /** Indexes, and words for rows an older generator stored without them; returns those rows. */',
-            '    public function setup(): int',
-            '    {',
-            ...($sorted !== [] ? ['        $this->sortCopiesUpgrade();'] : []),
-            '        Rows::ensureIndexes($this->collection(), [',
-            ...$indexes,
-            '        ]);',
-            ...($search !== null ? [
-                '        $rows = 0;',
-                '        $without = [\'$or\' => [[\'_words\' => [\'$exists\' => false]], [\'_wf\' => [\'$exists\' => false]]]];',
-                '        $old = $this->collection()->find($without, [\'typeMap\' => [\'root\' => \'array\', \'document\' => \'array\', \'array\' => \'array\']]);',
-                '        foreach ($old as $doc) {',
-                '            // only while still without words: a projector write in between keeps its own',
-                '            $done = $this->collection()->updateOne([\'_id\' => $doc[\'_id\']] + $without, [\'$set\' => self::words((array) $doc)]);',
-                '            $rows += $done->getModifiedCount() ?? 0;',
-                '        }',
-                '        Vocabulary::reconcile($this->collection(), Vocabulary::of($this->collection()));',
-                '',
-                '        return $rows;',
-            ] : ['', '        return 0;']),
-            '    }',
-            '',
             '    /** @return list<string> the store types it projects; every other one is passed over */',
             '    public function types(): array',
             '    {',
-            '        return [' . implode(', ', array_map(fn (Event $e): string => Str::studly($e->aggregate) . 'Events::' . $this->eventConst($e), $events)) . '];',
+            '        return [' . implode(', ', array_map(fn (Event $e): string => $this->q($e->type), $events)) . '];',
             '    }',
             '',
             '    /** The highest event id a row was projected from: where an older worker without a cursor stopped. */',
             '    public function lastPosition(): ?int',
             '    {',
-            '        return Rows::lastPosition($this->collection());',
+            '        return Rows::lastPosition($this->table->rows());',
             '    }',
             '',
-            '    /** The lane of an event: the row it writes, which is its subject\'s. */',
-            '    public function key' . Str::studly($readModel->name) . '(StoredEvent $event): ?string',
+            '    /** The lane of an event: the row it writes. */',
+            '    public function key' . $studly . '(StoredEvent $event): ?string',
             '    {',
-            '        return $event->subject;',
-            '    }',
-            '',
-            '    public function project' . Str::studly($readModel->name) . '(StoredEvent $event): void',
-            '    {',
-            '        switch ($event->type) {',
+            '        return match ($event->type) {',
         ];
-
+        $byField = [];
         foreach ($events as $event) {
-            $aggregate = $this->aggregateOf($context, $event->aggregate);
-            $eventsClass = Str::studly($event->aggregate) . 'Events';
-            $lines[] = '            case ' . $eventsClass . '::' . $this->eventConst($event) . ':';
-            $branch = $this->projectionBranch($readModel, $event, $aggregate, $pk, $event === $anchor, $sorted);
-            if ($event === $anchor) {
-                // the new row's words go in with it, so no read-back follows the write
-                $branch[0] = '                $doc = [';
-                $branch[count($branch) - 1] = '                ];';
-                $branch[] = $search !== null ? '                $this->upsert($doc + self::words($doc), (int) $event->id);' : '                $this->upsert($doc, (int) $event->id);';
-            }
-            $idExpr = '(string) ($event->payload[' . $this->q(Str::camel($aggregate?->identityField ?? $pk)) . "] ?? '')";
-            $reindex = $search !== null && $event !== $anchor && $event->lifecycle !== Lifecycle::Delete && $this->touchesWords($event, $search);
-            if ($reindex) {
-                $branch[] = '                $this->index(' . $idExpr . ');';
-            }
-            // a write that can change the row's words: the vocabulary follows what the row then holds
-            if ($search !== null && ($reindex || $event === $anchor || $event->lifecycle === Lifecycle::Delete)) {
-                $branch = [
-                    '                $this->withWords(' . $idExpr . ', function () use ($event): void {',
-                    ...array_map(static fn (string $line): string => '    ' . $line, $branch),
-                    '                });',
-                ];
-            }
-            $lines = array_merge($lines, $branch);
-            $lines[] = '                return;';
+            $byField[$this->rowKeyField($readModel, $event)][] = $this->q($event->type);
         }
-
-        $lines[] = '        }';
-        $lines[] = '    }';
-        if ($sorted !== []) {
-            $uses[] = $ns . '\\Shared\\Query\\Text';
-            array_push(
-                $lines,
-                '',
-                '    /** Adds the sort copies an older generator left out, for rows still without them. */',
-                '    private function sortCopiesUpgrade(): void',
-                '    {',
-            );
-            foreach ($sorted as $column) {
-                $copy = $this->q('_sort_' . $column);
-                array_push(
-                    $lines,
-                    '        foreach ($this->collection()->find([' . $copy . ' => [\'$exists\' => false]], [\'projection\' => [' . $this->q($column) . ' => 1]]) as $doc) {',
-                    '            // only while still without one: a projector write in between keeps its own',
-                    '            $this->collection()->updateOne([\'_id\' => $doc[\'_id\'], ' . $copy . ' => [\'$exists\' => false]], [\'$set\' => [' . $copy . ' => Text::sortCopy((string) ($doc[' . $this->q($column) . '] ?? \'\'))]]);',
-                    '        }',
-                );
-            }
-            $lines[] = '    }';
+        foreach ($byField as $field => $types) {
+            $lines[] = '            ' . implode(', ', $types) . ' => (string) $event->payload[' . $this->q((string) $field) . '],';
         }
-        if ($search !== null) {
-            $uses[] = $ns . '\\Shared\\Query\\QueryEngine';
-            $uses[] = $ns . '\\Shared\\Query\\Vocabulary';
-            array_push(
-                $lines,
-                '',
-                '    /** One write of a row; the vocabulary then gains and loses words by what the row holds, read back. */',
-                '    private function withWords(string $id, \\Closure $write): void',
-                '    {',
-                '        Vocabulary::write($this->collection(), Vocabulary::of($this->collection()), ' . $this->q($pk) . ', $id, $write);',
-                '    }',
-                '',
-                '    /** Keeps the row\'s words next to it, for the search to filter and list its vocabulary in the store. */',
-                '    private function index(string $id): void',
-                '    {',
-                '        $doc = $this->collection()->findOne([' . $this->q($pk) . ' => $id], [\'typeMap\' => [\'root\' => \'array\', \'document\' => \'array\', \'array\' => \'array\']]);',
-                '        if ($doc === null) {',
-                '            return;',
-                '        }',
-                '        $this->collection()->updateOne([' . $this->q($pk) . ' => $id], [\'$set\' => self::words((array) $doc)]);',
-                '    }',
-                '',
-                '    /**',
-                '     * @param array<string, mixed> $doc',
-                '     * @return array{_words: list<string>, _branch: list<string>, _wf: array<string, list<string>>, _ws: array<string, list<string>>}',
-                '     */',
-                '    private static function words(array $doc): array',
-                '    {',
-                '        return QueryEngine::reindex(self::SEARCH, $doc);',
-                '    }',
-            );
-        }
-        $uses[] = $ns . '\\Shared\\Rows\\Rows';
         array_push(
             $lines,
-            '',
-            '    /**',
-            '     * The row as the anchor event writes it, unless the row is already newer: an event handled',
-            '     * again after a restart finds its own position or a later one and changes nothing.',
-            '     *',
-            '     * @param array<string, mixed> $doc',
-            '     */',
-            '    private function upsert(array $doc, int $position): void',
-            '    {',
-            '        Rows::upsert($this->collection(), ' . $this->q($pk) . ', $doc, $position);',
+            '            default => $event->subject,',
+            '        };',
             '    }',
             '',
-            '    private function collection(): Collection',
+            '    public function project' . $studly . '(StoredEvent $event): void',
             '    {',
-            '        return $this->database->selectCollection(self::COLLECTION);',
-            '    }',
-            '}',
+            '        $position = (int) $event->id;',
+            '        switch ($event->type) {',
         );
+        foreach ($events as $event) {
+            $lines[] = '            case ' . $this->q($event->type) . ':';
+            array_push($lines, ...$this->projectionBranch($readModel, $event, $this->insertsRow($event, $events)));
+            $lines[] = '                return;';
+        }
+        array_push($lines, '        }', '    }', '}');
 
-        $project->add('src/' . $ctx . '/ReadModel/' . $class . '.php', $this->phpFile($rmNs, $uses, $lines));
+        $project->add('src/' . $ctx . '/ReadModel/' . $studly . 'Projector.php', $this->phpFile($ns . '\\' . $ctx . '\\ReadModel', [
+            $ns . '\\Shared\\EventStore\\EventConsumer',
+            $ns . '\\Shared\\EventStore\\Fields',
+            $ns . '\\Shared\\EventStore\\StoredEvent',
+            $ns . '\\Shared\\Rows\\ReadTable',
+            $ns . '\\Shared\\Rows\\Rows',
+            'MongoDB\\Database',
+        ], $lines));
     }
 
-    /** @param array<string, mixed> $search */
-    private function touchesWords(Event $event, array $search): bool
+    /** The field of an event that names its row: the one with the name of the row key, else the id of its aggregate. */
+    private function rowKeyField(ReadModel $readModel, Event $event): string
     {
-        foreach ($event->data as $field) {
-            if (in_array(Str::snake($field->name), QuerySpec::wordColumns($search), true)) {
-                return true;
-            }
-        }
+        $key = $readModel->key();
 
-        return false;
+        return Str::camel($event->data->has($key) ? $key : ($this->model?->aggregate($event->boundedContext, $event->aggregate)->identityField ?? $key));
     }
 
     /** @return list<string> */
-    /** @param list<string> $sorted the columns a list orders by, each stored with its sort copy */
-    private function projectionBranch(ReadModel $readModel, Event $event, ?Aggregate $aggregate, string $pk, bool $isAnchor, array $sorted = []): array
+    private function projectionBranch(ReadModel $readModel, Event $event, bool $isAnchor): array
     {
-        $idField = $aggregate?->identityField ?? $pk;
-        $idKey = '$event->payload[' . $this->q(Str::camel($idField)) . ']';
-        $idExpr = '(string) (' . $idKey . " ?? '')";
-
+        $key = '(string) $event->payload[' . $this->q($this->rowKeyField($readModel, $event)) . ']';
         if (!$isAnchor && $event->lifecycle === Lifecycle::Delete) {
-            return ['                Rows::delete($this->collection(), ' . $this->q($pk) . ', ' . $idExpr . ', (int) $event->id);'];
+            return ['                $this->table->delete(' . $key . ', $position);'];
         }
-
-        if ($isAnchor) {
-            $lines = [
-                '                $this->collection()->insertOne([',
-            ];
-            foreach ($readModel->columns as $column) {
-                $col = $this->q(Str::snake($column->name));
-                if ($column->name === $idField) {
-                    $lines[] = '                    ' . $col . ' => ' . $idExpr . ',';
-                } elseif ($event->data->has($column->name)) {
-                    $value = Types::payloadCast($column, '$event->payload[' . $this->q(Str::camel($column->name)) . ']');
-                    $lines[] = '                    ' . $col . ' => ' . $value . ',';
-                } else {
-                    $value = $column->required || $column->hasDefault ? Types::defaultLiteral($column) : 'null';
-                    $lines[] = '                    ' . $col . ' => ' . $value . ',';
+        $lines = [$isAnchor ? '                $this->table->insert([' : '                $this->table->update(' . $key . ', ['];
+        foreach ($readModel->columns as $column) {
+            $isKey = $column->name === $readModel->key();
+            $name = $this->q(Str::camel($column->name));
+            $field = $event->data->field($column->name);
+            if (!$isAnchor) {
+                if (!$isKey && $field !== null) {
+                    $lines[] = '                    ...Fields::stated($event->payload, ' . $name . '),';
                 }
-                if (in_array(Str::snake($column->name), $sorted, true)) {
-                    $lines[] = '                    ' . $this->q('_sort_' . Str::snake($column->name)) . ' => Text::sortCopy((string) (' . ($column->name === $idField ? $idExpr : $value) . ')),';
-                }
-            }
-            $lines[] = '                ]);';
-
-            return $lines;
-        }
-
-        // mutate: update the columns the event carries (besides identity)
-        // a row already past this event keeps what the later events wrote
-        $lines = [
-            '                Rows::update($this->collection(), ' . $this->q($pk) . ', ' . $idExpr . ', [',
-        ];
-        foreach ($event->data as $field) {
-            if ($field->name === $idField || !$readModel->columns->has($field->name)) {
                 continue;
             }
-            $col = $this->q(Str::snake($field->name));
-            $value = Types::payloadCast($field, '$event->payload[' . $this->q(Str::camel($field->name)) . ']');
-            $lines[] = '                    ' . $col . ' => ' . $value . ',';
-            if (in_array(Str::snake($field->name), $sorted, true)) {
-                $lines[] = '                    ' . $this->q('_sort_' . Str::snake($field->name)) . ' => Text::sortCopy((string) (' . $value . ')),';
-            }
+            $lines[] = '                    ' . $name . ' => ' . match (true) {
+                $isKey => $key,
+                $field === null => Types::defaultLiteral($column),
+                default => 'Fields::value($event->payload, ' . $name . ', ' . Types::defaultLiteral($field->hasDefault ? $field : $column) . ')',
+            } . ',';
         }
-        $lines[] = '                ], (int) $event->id);';
+        $lines[] = '                ], $position);';
 
         return $lines;
     }
 
-    // ---- Read model: finder (query side) ------------------------------------------
-
-    private function emitFinder(GeneratedProject $project, string $ns, BoundedContext $context, ReadModel $readModel): void
+    /** Every read model of the app: both roles make the indexes, the worker upgrades the rows. */
+    private function emitReadTables(GeneratedProject $project, string $ns, Model $model): void
     {
-        $ctx = Str::studly($context->name);
-        $rmNs = $ns . '\\' . $ctx . '\\ReadModel';
-        $class = Str::studly($readModel->name) . 'Finder';
-        $collection = 'rm_' . Str::snake($readModel->name);
-        $pk = $this->primaryKeyColumn($readModel);
-        $queried = QuerySpec::queriesOf($context, $readModel) !== [];
-        $search = QuerySpec::indexedSearch($context, $readModel);
-        $searched = $search !== null;
-        $uses = ['MongoDB\\Collection', 'MongoDB\\Database', $ns . '\\Shared\\Rows\\Rows'];
-        if ($queried) {
-            $uses[] = $ns . '\\Shared\\Query\\' . ($searched ? 'SlimSource' : 'RowSource');
-            if ($searched) {
-                $uses[] = $ns . '\\Shared\\Query\\Vocabulary';
+        $tables = [];
+        foreach ($model->boundedContexts as $context) {
+            foreach ($context->readModels as $readModel) {
+                $tables[] = '            \\' . $ns . '\\' . Str::studly($context->name) . '\\ReadModel\\' . Str::studly($readModel->name) . 'Projector::table($this->database),';
             }
-            if ($searched) {
-                $uses[] = $ns . '\\Shared\\Query\\SlimCandidate';
-            }
-            $uses[] = $ns . '\\Shared\\Query\\StoreFilter';
-            $uses[] = $ns . '\\Shared\\Query\\PageSource';
         }
-        $columns = $this->q(implode(',', array_map(static fn (Field $f): string => Str::snake($f->name), $readModel->columns->fields)));
-
-        $hydrate = [];
-        $slimCasts = [];
-        foreach ($readModel->columns as $column) {
-            $col = Str::snake($column->name);
-            $expr = '$doc[' . $this->q($col) . ']';
-            $value = $column->required || $column->hasDefault || $column->isIdentity
-                ? Types::payloadCast($column, $expr)
-                : $expr . ' ?? null';
-            $hydrate[] = '            ' . $this->q($col) . ' => ' . $value . ',';
-            $slimCasts[] = '                ' . $this->q($col) . ' => ' . $value . ',';
-        }
-
-        $lines = [
-            'final class ' . $class . ($queried ? ' implements ' . ($searched ? 'SlimSource' : 'RowSource') . ', PageSource' : ''),
+        $project->add('src/Shared/Rows/AppTables.php', $this->phpFile($ns . '\\Shared\\Rows', ['MongoDB\\Database'], [
+            'final readonly class AppTables implements ReadTables',
             '{',
-            '    private const COLLECTION = ' . $this->q($collection) . ';',
-            '    private const COLUMNS = ' . $columns . ';',
-            ...($searched ? ['    private const SEARCH_COLUMNS = ' . QuerySpec::literal(array_map(static fn (array $f): string => (string) $f['column'], $search['fields']), 1) . ';'] : []),
-            '',
-            '    public function __construct(private readonly Database $database)',
+            '    public function __construct(private Database $database)',
             '    {',
             '    }',
             '',
-            '    /** @return list<array<string, mixed>> */',
             '    public function all(): array',
             '    {',
-            '        return $this->rows([]);',
-            '    }',
-            '',
-            '    /** @return list<array<string, mixed>> */',
-            '    public function whereEquals(string $column, string $value): array',
-            '    {',
-            '        if (!in_array($column, explode(\',\', self::COLUMNS), true)) {',
-            '            throw new \\InvalidArgumentException(\'not a column: \' . $column);',
-            '        }',
-            '',
-            '        return $this->rows([$column => $value]);',
-            '    }',
-            ...($queried ? [
-                '',
-                '    /**',
-                '     * @param list<array{op: string, column: string, value: mixed}> $filters',
-                '     * @return list<array<string, mixed>>',
-                '     */',
-                '    public function matching(array $filters): array',
-                '    {',
-                '        $and = StoreFilter::mongo($filters, explode(\',\', self::COLUMNS));',
-                '',
-                '        return $this->rows($and === [] ? [] : [\'$and\' => $and]);',
-                '    }',
-                '',
-                '    /**',
-                '     * @param list<array{op: string, column: string, value: mixed}> $filters',
-                '     * @param list<array{column: string, desc: bool, text: bool}> $order',
-                '     * @return array{items: list<array<string, mixed>>, total: int}',
-                '     */',
-                '    public function page(array $filters, array $order, int $limit, int $offset): array',
-                '    {',
-                '        $columns = explode(\',\', self::COLUMNS);',
-                '        $and = StoreFilter::mongo($filters, $columns);',
-                '        $filter = $and === [] ? [] : [\'$and\' => $and];',
-                '        $sort = [];',
-                '        foreach ($order as $o) {',
-                '            if (!in_array(str_starts_with($o[\'column\'], \'_sort_\') ? substr($o[\'column\'], 6) : $o[\'column\'], $columns, true)) {',
-                '                throw new \\InvalidArgumentException(\'not a column: \' . $o[\'column\']);',
-                '            }',
-                '            // strings compare by their bytes, as the engine compares them',
-                '            $sort[$o[\'column\']] ??= $o[\'desc\'] ? -1 : 1;',
-                '        }',
-                '        // one read answers the items and the total, so a row written between two reads cannot sit in only one half',
-                '        $pipeline = [];',
-                '        if ($filter !== []) {',
-                '            $pipeline[] = [\'$match\' => $filter];',
-                '        }',
-                '        if ($sort !== []) {',
-                '            // the order sits before the split, so the store can take it from an index',
-                '            $pipeline[] = [\'$sort\' => $sort];',
-                '        }',
-                '        $items = [[\'$skip\' => $offset]];',
-                '        if ($limit > 0) {',
-                '            $items[] = [\'$limit\' => $limit];',
-                '        }',
-                '        $items[] = [\'$project\' => [\'_words\' => 0, \'_branch\' => 0, \'_wf\' => 0, \'_ws\' => 0]];',
-                '        $pipeline[] = [\'$facet\' => [\'items\' => $items, \'total\' => [[\'$count\' => \'n\']]]];',
-                '        $answer = $this->collection()->aggregate($pipeline, [\'typeMap\' => [\'root\' => \'array\', \'document\' => \'array\', \'array\' => \'array\']])->toArray()[0] ?? [];',
-                '        $total = (int) (($answer[\'total\'][0][\'n\'] ?? 0));',
-                '        $rows = [];',
-                '        foreach ((array) ($answer[\'items\'] ?? []) as $doc) {',
-                '            $rows[] = $this->hydrate((array) $doc);',
-                '        }',
-                '',
-                '        return [\'items\' => $rows, \'total\' => $total];',
-                '    }',
-            ] : []),
-            ...($searched ? [
-                '',
-                '    /** @return list<string> */',
-                '    public function vocabulary(bool $branch): array',
-                '    {',
-                '        return $branch ? Rows::distinct($this->collection(), \'_branch\') : Vocabulary::words(Vocabulary::of($this->collection()));',
-                '    }',
-                '',
-                '    /**',
-                '     * @param list<list<string>> $any',
-                '     * @param list<array{op: string, column: string, value: mixed}> $filters',
-                '     * @return list<array<string, mixed>>',
-                '     */',
-                '    public function withWords(array $any, array $filters = []): array',
-                '    {',
-                '        $words = array_map(static fn (array $words): array => [\'_words\' => [\'$in\' => $words]], $any);',
-                '',
-                '        return $this->rows([\'$and\' => [...$words, ...StoreFilter::mongo($filters, explode(\',\', self::COLUMNS))]]);',
-                '    }',
-                '',
-                '    /**',
-                '     * @param list<string> $columns',
-                '     * @param list<array{op: string, column: string, value: mixed}> $filters',
-                '     * @param list<list<string>>|null $any',
-                '     * @param list<string> $wanted',
-                '     * @return list<array<string, mixed>>',
-                '     */',
-                '    public function slim(array $columns, array $filters, ?array $any, array $wanted): array',
-                '    {',
-                '        $known = explode(\',\', self::COLUMNS);',
-                '        $projection = [\'_id\' => 0];',
-                '        foreach ($columns as $column) {',
-                '            if (!in_array($column, $known, true)) {',
-                '                throw new \\InvalidArgumentException(\'not a column: \' . $column);',
-                '            }',
-                '            $projection[$column] = 1;',
-                '        }',
-                '        $and = StoreFilter::mongo($filters, $known);',
-                '        if ($any !== null) {',
-                '            foreach ($any as $words) {',
-                '                $and[] = [\'_words\' => [\'$in\' => $words]];',
-                '            }',
-                '            // only the stored words some query word can match leave the store; the others score nothing',
-                '            foreach (self::SEARCH_COLUMNS as $column) {',
-                '                foreach ([\'_wf\', \'_ws\'] as $part) {',
-                '                    $projection[$part . \'_\' . $column] = [\'$filter\' => [\'input\' => [\'$ifNull\' => [\'$\' . $part . \'.\' . $column, []]], \'cond\' => [\'$in\' => [\'$$this\', $wanted]]]];',
-                '                }',
-                '            }',
-                '        }',
-                '        $rows = [];',
-                '        foreach ($this->collection()->find($and === [] ? [] : [\'$and\' => $and], [\'sort\' => [' . $this->q($pk) . ' => 1], \'projection\' => $projection]) as $doc) {',
-                '            $doc = (array) $doc;',
-                '            $words = [];',
-                '            if ($any !== null) {',
-                '                foreach (self::SEARCH_COLUMNS as $column) {',
-                '                    $words[$column] = [array_values((array) ($doc[\'_wf_\' . $column] ?? [])), array_values((array) ($doc[\'_ws_\' . $column] ?? []))];',
-                '                }',
-                '            }',
-                '            $rows[] = new SlimCandidate($this->hydrateSlim($doc, $columns), $words);',
-                '        }',
-                '',
-                '        return $rows;',
-                '    }',
-                '',
-                '    /**',
-                '     * @param list<string> $keys',
-                '     * @return array<string, array<string, mixed>>',
-                '     */',
-                '    public function byKeys(array $keys): array',
-                '    {',
-                '        $out = [];',
-                '        foreach ($keys === [] ? [] : $this->rows([' . $this->q($pk) . ' => [\'$in\' => $keys]]) as $row) {',
-                '            $out[(string) $row[' . $this->q($pk) . ']] = $row;',
-                '        }',
-                '',
-                '        return $out;',
-                '    }',
-                '',
-                '    /**',
-                '     * @param array<string, list<array{op: string, column: string, value: mixed}>> $facets',
-                '     * @return array<string, array<string, int>>',
-                '     */',
-                '    public function facetCounts(array $facets): array',
-                '    {',
-                '        $known = explode(\',\', self::COLUMNS);',
-                '        $branches = [];',
-                '        foreach ($facets as $column => $filters) {',
-                '            if (!in_array($column, $known, true)) {',
-                '                throw new \\InvalidArgumentException(\'not a column: \' . $column);',
-                '            }',
-                '            $and = StoreFilter::mongo($filters, $known);',
-                '            $field = \'$\' . $column;',
-                '            // a list counts each of its strings once per row; a value or element that is no string counts for nothing',
-                '            $values = [\'$cond\' => [[\'$isArray\' => $field], [\'$setUnion\' => [[\'$filter\' => [\'input\' => $field, \'cond\' => [\'$eq\' => [[\'$type\' => \'$$this\'], \'string\']]]]]], [\'$cond\' => [[\'$eq\' => [[\'$type\' => $field], \'string\']], [$field], []]]]];',
-                '            $branches[\'f\' . count($branches)] = [',
-                '                [\'$match\' => $and === [] ? (object) [] : [\'$and\' => $and]],',
-                '                [\'$project\' => [\'_id\' => 0, \'v\' => $values]],',
-                '                [\'$unwind\' => \'$v\'],',
-                '                [\'$group\' => [\'_id\' => \'$v\', \'n\' => [\'$sum\' => 1]]],',
-                '            ];',
-                '        }',
-                '        if ($branches === []) {',
-                '            return [];',
-                '        }',
-                '        // one pass over the rows for every facet',
-                '        $all = $this->collection()->aggregate([[\'$facet\' => $branches]])->toArray()[0] ?? [];',
-                '        $out = [];',
-                '        foreach (array_keys($facets) as $i => $column) {',
-                '            $out[$column] = [];',
-                '            foreach ($all[\'f\' . $i] ?? [] as $group) {',
-                '                $value = (string) ($group[\'_id\'] ?? \'\');',
-                '                $out[$column][$value] = ($out[$column][$value] ?? 0) + (int) $group[\'n\'];',
-                '            }',
-                '        }',
-                '',
-                '        return $out;',
-                '    }',
-                '',
-                '    /**',
-                '     * @param list<string> $columns',
-                '     * @param list<array{op: string, column: string, value: mixed}> $filters',
-                '     * @param array{lat: string, lng: string} $geo',
-                '     * @return array{rows: list<array<string, mixed>>, total: int}',
-                '     */',
-                '    public function nearest(array $columns, array $filters, array $geo, float $lat, float $lng, int $reach): array',
-                '    {',
-                '        $known = explode(\',\', self::COLUMNS);',
-                '        $projection = [\'_id\' => 0];',
-                '        foreach ([...$columns, $geo[\'lat\'], $geo[\'lng\']] as $column) {',
-                '            if (!in_array($column, $known, true)) {',
-                '                throw new \\InvalidArgumentException(\'not a column: \' . $column);',
-                '            }',
-                '        }',
-                '        foreach ($columns as $column) {',
-                '            $projection[$column] = 1;',
-                '        }',
-                '        $and = StoreFilter::mongo($filters, $known);',
-                '        $phi = [\'$degreesToRadians\' => [\'$ifNull\' => [\'$\' . $geo[\'lat\'], 0]]];',
-                '        $half = static fn (array $angle): array => [\'$pow\' => [[\'$sin\' => [\'$divide\' => [$angle, 2]]], 2]];',
-                '        $a = [\'$add\' => [',
-                '            $half([\'$subtract\' => [$phi, deg2rad($lat)]]),',
-                '            [\'$multiply\' => [cos(deg2rad($lat)), [\'$cos\' => $phi], $half([\'$degreesToRadians\' => [\'$subtract\' => [[\'$ifNull\' => [\'$\' . $geo[\'lng\'], 0]], $lng]]])]],',
-                '        ]];',
-                '        $projection[\'_d\'] = [\'$multiply\' => [2 * 6371000.0, [\'$asin\' => [\'$sqrt\' => [\'$min\' => [1, $a]]]]]];',
-                '        $reach = max(1, $reach);',
-                '        for ($limit = $reach > PHP_INT_MAX - 32 ? PHP_INT_MAX : $reach + 32; ; $limit = $limit > intdiv(PHP_INT_MAX, 2) ? PHP_INT_MAX : $limit * 2) {',
-                '            $answer = $this->collection()->aggregate([',
-                '                [\'$match\' => $and === [] ? (object) [] : [\'$and\' => $and]],',
-                '                [\'$project\' => $projection],',
-                '                [\'$facet\' => [\'n\' => [[\'$count\' => \'n\']], \'top\' => [[\'$sort\' => [\'_d\' => 1, ' . $this->q($pk) . ' => 1]], [\'$limit\' => $limit]]]],',
-                '            ])->toArray()[0] ?? [];',
-                '            $total = (int) ($answer[\'n\'][0][\'n\'] ?? 0);',
-                '            $top = array_values((array) ($answer[\'top\'] ?? []));',
-                '            if ($top === []) {',
-                '                return [\'rows\' => [], \'total\' => $total];',
-                '            }',
-                '            // the store\'s distance is within a fraction of a meter of the engine\'s: 2 m keep every row that can tie',
-                '            $within = (float) $top[min($reach, count($top)) - 1][\'_d\'] + 2;',
-                '            if (count($top) < $limit || (float) $top[count($top) - 1][\'_d\'] > $within) {',
-                '                break;',
-                '            }',
-                '        }',
-                '        $rows = [];',
-                '        foreach ($top as $doc) {',
-                '            if ((float) $doc[\'_d\'] <= $within) {',
-                '                $rows[] = $this->hydrateSlim((array) $doc, $columns);',
-                '            }',
-                '        }',
-                '',
-                '        return [\'rows\' => $rows, \'total\' => $total];',
-                '    }',
-            ] : []),
-            '',
-            '    /**',
-            '     * @param array<string, mixed> $filter',
-            '     * @return list<array<string, mixed>>',
-            '     */',
-            '    private function rows(array $filter): array',
-            '    {',
-            '        $rows = [];',
-            '        $options = [\'sort\' => [' . $this->q($pk) . ' => 1], \'projection\' => [\'_words\' => 0, \'_branch\' => 0, \'_wf\' => 0, \'_ws\' => 0]];',
-            '        foreach ($this->collection()->find($filter, $options) as $doc) {',
-            '            $rows[] = $this->hydrate((array) $doc);',
-            '        }',
-            '',
-            '        return $rows;',
-            '    }',
-            '',
-            '    /** @return array<string, mixed>|null */',
-            '    public function find(string $id): ?array',
-            '    {',
-            '        $doc = Rows::find($this->collection(), ' . $this->q($pk) . ', $id);',
-            '',
-            '        return $doc === null ? null : $this->hydrate($doc);',
-            '    }',
-            '',
-            '    /**',
-            '     * @param array<string, mixed> $doc',
-            '     * @return array<string, mixed>',
-            '     */',
-            '    private function hydrate(array $doc): array',
-            '    {',
-            '        // _id is Mongo bookkeeping, _position the store event id - neither is part of the row.',
             '        return [',
-        ];
-        $lines = array_merge($lines, $hydrate);
-        $lines[] = '        ];';
-        $lines[] = '    }';
-        if ($searched) {
-            $lines = array_merge($lines, [
-                '',
-                '    /**',
-                '     * The values of `hydrate` for the columns a slim candidate carries.',
-                '     *',
-                '     * @param array<string, mixed> $doc',
-                '     * @param list<string> $columns',
-                '     * @return array<string, mixed>',
-                '     */',
-                '    private function hydrateSlim(array $doc, array $columns): array',
-                '    {',
-                '        $row = [];',
-                '        foreach ($columns as $column) {',
-                '            $row[$column] = match ($column) {',
-                ...$slimCasts,
-                '            };',
-                '        }',
-                '',
-                '        return $row;',
-                '    }',
-            ]);
-        }
-        $lines[] = '';
-        $lines[] = '    private function collection(): Collection';
-        $lines[] = '    {';
-        $lines[] = '        return $this->database->selectCollection(self::COLLECTION);';
-        $lines[] = '    }';
-        $lines[] = '}';
-
-        $project->add(
-            'src/' . $ctx . '/ReadModel/' . $class . '.php',
-            $this->phpFile($rmNs, $uses, $lines),
-        );
+            ...$tables,
+            '        ];',
+            '    }',
+            '}',
+        ]));
     }
 
     // ---- API controller -------------------------------------------------------------
@@ -1415,56 +1022,42 @@ class SymfonyAdapter implements Adapter
         $base = '/' . $context->name;
 
         $uses = [
-            $ns . '\\Shared\\DomainViolation',
-            $ns . '\\Shared\\Errors',
-            $ns . '\\Shared\\EventStore\\SchemaMismatch',
+            $ns . '\\Shared\\Command\\Commands',
+            $ns . '\\Shared\\Http\\Body',
             $ns . '\\Shared\\Http\\Payload',
             $ns . '\\Shared\\Ops\\Telemetry',
-            $ns . '\\Shared\\Subscription\\Causation',
-            'Symfony\\Bundle\\FrameworkBundle\\Controller\\AbstractController',
+            'MongoDB\\Database',
             'Symfony\\Component\\HttpFoundation\\JsonResponse',
             'Symfony\\Component\\HttpFoundation\\Request',
-            'Symfony\\Component\\HttpFoundation\\Response',
+            'Symfony\\Component\\HttpKernel\\Attribute\\AsController',
             'Symfony\\Component\\Routing\\Attribute\\Route',
-            'Symfony\\Component\\Uid\\Uuid',
         ];
 
-        $ctorArgs = [];
+        $ctorArgs = ['        private readonly Commands $commands,'];
         $body = [];
 
         foreach ($context->aggregates as $aggregate) {
-            $aggClass = Str::studly($aggregate->name);
-            $serviceProp = Str::camel($aggregate->name) . 'Service';
-            $uses[] = $ns . '\\' . $ctx . '\\Application\\' . $aggClass . 'Service';
-            $ctorArgs[] = '        private readonly ' . $aggClass . 'Service $' . $serviceProp . ',';
-
             foreach ($aggregate->commands as $command) {
-                $uses[] = $ns . '\\' . $ctx . '\\Domain\\Command\\' . Str::studly($command->name);
-                $body[] = '';
-                $body = array_merge($body, $this->commandAction($context, $command, $serviceProp, $base));
+                $body = [...$body, '', ...$this->commandAction($context, $command, $base)];
             }
         }
 
-        foreach ($context->readModels as $readModel) {
-            $finderProp = Str::camel($readModel->name) . 'Finder';
-            $uses[] = $ns . '\\' . $ctx . '\\ReadModel\\' . Str::studly($readModel->name) . 'Finder';
-            $ctorArgs[] = '        private readonly ' . Str::studly($readModel->name) . 'Finder $' . $finderProp . ',';
-        }
+        $ctorArgs[] = '        private readonly Database $database,';
 
         foreach ($context->queries as $query) {
             $readModel = $context->readModel($query->readModel);
             if ($readModel === null) {
                 continue;
             }
-            $finderProp = Str::camel($readModel->name) . 'Finder';
-            $body[] = '';
-            $body = array_merge($body, $this->queryAction($context, $query, $finderProp));
+            // every query answers { items, total } through the engine, annotated or not (0008 section 5)
+            $body = [...$body, '', ...QuerySpec::controllerAction($this->namespace, $context->name, $query)];
         }
 
         $uses = array_values(array_unique($uses));
 
         $lines = [
-            'final class ' . $ctx . 'Controller extends AbstractController',
+            '#[AsController]',
+            'final class ' . $ctx . 'Controller',
             '{',
             '    public function __construct(',
         ];
@@ -1472,26 +1065,6 @@ class SymfonyAdapter implements Adapter
         $lines[] = '    ) {';
         $lines[] = '    }';
         $lines = array_merge($lines, $body);
-        $lines[] = '';
-        $lines[] = '    /** @return array<string, mixed>|null the fields, or null for a body that is no JSON object */';
-        $lines[] = '    private function payload(Request $request): ?array';
-        $lines[] = '    {';
-        $lines[] = '        return Payload::fields($request->getContent());';
-        $lines[] = '    }';
-        $lines[] = '';
-        $lines[] = '    /** The id the server span gave the request; a command the app sent to itself gets a new one. */';
-        $lines[] = '    private function correlationId(Request $request): string';
-        $lines[] = '    {';
-        $lines[] = '        return (string) ($request->attributes->get(Telemetry::CORRELATION) ?? Uuid::v4()->toRfc4122());';
-        $lines[] = '    }';
-        $lines[] = '';
-        $lines[] = '    /** What a command this app sent to itself was caused by; a request from outside carries none. */';
-        $lines[] = '    private function causation(Request $request): ?string';
-        $lines[] = '    {';
-        $lines[] = '        $causation = $request->attributes->get(Causation::ATTRIBUTE);';
-        $lines[] = '';
-        $lines[] = '        return is_string($causation) && $causation !== \'\' ? $causation : null;';
-        $lines[] = '    }';
         $lines[] = '}';
 
         $project->add(
@@ -1501,126 +1074,151 @@ class SymfonyAdapter implements Adapter
     }
 
     /** @return list<string> */
-    private function commandAction(BoundedContext $context, Command $command, string $serviceProp, string $base): array
+    private function commandAction(BoundedContext $context, Command $command, string $base): array
     {
-        $method = 'run' . Str::studly($command->name);
-        $action = Str::controllerAction($command->name);
-        $cmdClass = Str::studly($command->name);
-        $routeName = $context->name . '_' . Str::snake($command->name);
-        $path = $base . '/' . $command->name;
-
-        $args = [];
-        foreach ($command->data as $field) {
-            $args[] = $this->castFromPayload($field);
-        }
-        $argList = implode(', ', $args);
-
-        [$bodyCheck, $fieldCheck] = $this->payloadCheck($command);
-        $lines = [
-            '    #[Route(' . $this->q($path) . ', name: ' . $this->q($routeName) . ', methods: [\'POST\'])]',
-            '    public function ' . $action . '(Request $request): JsonResponse',
+        return [
+            '    #[Route(' . $this->q($base . '/' . $command->name) . ', name: ' . $this->q($context->name . '_' . Str::snake($command->name)) . ', methods: [\'POST\'])]',
+            '    public function ' . Str::controllerAction($command->name) . '(Request $request): JsonResponse',
             '    {',
-            '        $data = $this->payload($request);',
-            ...$bodyCheck,
-            // a body that parsed goes to the router: its field refusal is a failed route (blueprint R3-6)
-            '        $correlationId = $this->correlationId($request);',
-            '',
-            '        return Telemetry::route(Telemetry::COMMAND_ROUTER, ' . $this->q($command->domain . '.' . $command->aggregate . '.' . $command->name) . ', $correlationId, function () use ($request, $data, $correlationId): JsonResponse {',
-            ...array_map(static fn (string $line): string => $line === '' ? '' : '    ' . $line, $fieldCheck),
+            '        return new JsonResponse([\'id\' => $this->commands->route(' . $this->q(self::commandType($command)) . ', Payload::read(Body::read($request)), Telemetry::correlationId($request))]);',
+            '    }',
         ];
-        $inner = [];
-
-        if ($command->lifecycle === Lifecycle::Create) {
-            $call = '$id = $this->' . $serviceProp . '->' . $method . '(new ' . $cmdClass . '(' . $argList . '), $correlationId, $this->causation($request));';
-            $success = 'return new JsonResponse([\'id\' => $id]);';
-        } else {
-            $call = '$this->' . $serviceProp . '->' . $method . '(new ' . $cmdClass . '(' . $argList . '), $correlationId, $this->causation($request));';
-            $success = 'return new JsonResponse([\'id\' => (string) ($data[\'id\'] ?? \'\')]);';
-        }
-
-        $inner[] = '        try {';
-        $inner[] = '            ' . $call;
-        $inner[] = '';
-        $inner[] = '            ' . $success;
-        $inner[] = '        } catch (DomainViolation $e) {';
-        $inner[] = '            [$status, $body, $headers] = Errors::toHttp($e, ' . $this->q($command->name) . ');';
-        $inner[] = '';
-        $inner[] = '            return new JsonResponse($body, $status, $headers);';
-        $inner[] = '        } catch (SchemaMismatch $e) {';
-        $inner[] = '            [$status, $body] = Errors::schemaMismatch(' . $this->q($command->name) . ', $e);';
-        $inner[] = '';
-        $inner[] = '            return new JsonResponse($body, $status);';
-        $inner[] = '        }';
-        foreach ($inner as $line) {
-            $lines[] = $line === '' ? '' : '    ' . $line;
-        }
-        $lines[] = '        });';
-        $lines[] = '    }';
-
-        return $lines;
     }
 
-    /** @return list<string> */
-    private function queryAction(BoundedContext $context, Query $query, string $finderProp): array
+    private static function commandType(Command $command): string
     {
-        // every query answers { items, total } through the engine, annotated or not (0008 §5)
-        return QuerySpec::controllerAction($this->namespace, $context->name, $query, $finderProp);
+        return $command->domain . '.' . $command->aggregate . '.' . $command->name;
+    }
+
+    /** The one entry of every command: its input schema, then its service. */
+    private function emitCommandRouter(GeneratedProject $project, string $ns, Model $model): void
+    {
+        $schemas = [];
+        $arms = [];
+        $services = [];
+        foreach ($model->boundedContexts as $context) {
+            $ctx = Str::studly($context->name);
+            foreach ($context->aggregates as $aggregate) {
+                $service = Str::camel($context->name . '-' . $aggregate->name);
+                $services[] = '        private readonly \\' . $ns . '\\' . $ctx . '\\Application\\' . Str::studly($aggregate->name) . 'Service $' . $service . ',';
+                foreach ($aggregate->commands as $command) {
+                    $type = $this->q(self::commandType($command));
+                    $schemas[] = '            ' . $type . ' => [' . self::schemaLiteral($this->inputSchema($aggregate, $command)) . ', ' . $this->door($aggregate, $command) . '],';
+                    $arms[] = '                ' . $type . ' => $this->' . $service . '->run' . Str::studly($command->name)
+                        . '(new \\' . $ns . '\\' . $ctx . '\\Domain\\Command\\' . Str::studly($command->name) . '($data), $correlationId, $causation),';
+                }
+            }
+        }
+        $lines = [
+            'final class CommandRouter implements Commands',
+            '{',
+            '    public function __construct(',
+            ...$services,
+            '    ) {',
+            '    }',
+            '',
+            '    public function route(string $type, Payload $payload, string $correlationId, ?string $causation = null): string',
+            '    {',
+            '        return Telemetry::route(Telemetry::COMMAND_ROUTER, $type, $correlationId, function () use ($type, $payload, $correlationId, $causation): string {',
+            '            $data = $payload->fields(...self::input($type));',
+            '',
+            '            return match ($type) {',
+            ...$arms,
+            '            };',
+            '        });',
+            '    }',
+            '',
+            '    /** @return array{array<string, mixed>, Door} the input schema, where of an id only the presence counts, and what a sender from outside is asked beyond it */',
+            '    private static function input(string $type): array',
+            '    {',
+            '        return match ($type) {',
+            ...$schemas,
+            "            default => throw new \\LogicException('no command ' . \$type),",
+            '        };',
+            '    }',
+            '}',
+        ];
+        $project->add('src/Shared/Command/CommandRouter.php', $this->phpFile($ns . '\\Shared\\Command', [
+            $ns . '\\Shared\\Http\\Door',
+            $ns . '\\Shared\\Http\\Payload',
+            $ns . '\\Shared\\Ops\\Telemetry',
+        ], $lines));
+    }
+
+    private function door(Aggregate $aggregate, Command $command): string
+    {
+        $named = !$aggregate->free && $command->lifecycle === Lifecycle::Create && $command->data->has($aggregate->identityField);
+        $args = array_filter([
+            'rules' => ValueRules::of($aggregate, $command),
+            'open' => ValueRules::open($aggregate, $command),
+            'newId' => $named ? $aggregate->identityField : null,
+        ]);
+        $parts = [];
+        foreach ($args as $name => $value) {
+            $parts[] = $name . ': ' . Types::phpLiteral($value);
+        }
+
+        return 'new Door(' . implode(', ', $parts) . ')';
+    }
+
+    /** @return array<string, mixed> of the identity only its presence is checked: its value is judged as an id */
+    private function inputSchema(Aggregate $aggregate, Command $command): array
+    {
+        $schema = self::schemaOf($command->data, static fn (string $name): string => $name);
+        foreach ($command->data as $field) {
+            if (!$aggregate->free && $field->name === $aggregate->identityField) {
+                $schema['properties'][$field->name] = [];
+            } elseif ($field->hasDefault) {
+                $issues = [];
+                $schema['properties'][$field->name]['default'] = Values::judge($field->schema, $field->default, [], $issues);
+            }
+        }
+
+        return $schema;
     }
 
     /**
-     * Refuses a body that is no JSON object (before the router), and a field of the wrong JSON type
-     * (inside it), with 400.
-     *
-     * @return array{0: list<string>, 1: list<string>}
+     * @param \Closure(string): string $name of a field in the stored or sent object
+     * @return array<string, mixed> the JSON Schema the app checks values against
      */
-    private function payloadCheck(Command $command): array
+    private static function schemaOf(Schema $data, \Closure $name): array
     {
-        $types = [];
-        foreach ($command->data as $field) {
-            $types[] = $this->q($field->name) . ' => ' . $this->typeLiteral($field);
+        $schema = ['type' => 'object', 'properties' => [], 'required' => []];
+        foreach ($data as $field) {
+            $schema['properties'][$name($field->name)] = self::checked($field->schema);
+            if ($field->required) {
+                $schema['required'][] = $name($field->name);
+            }
         }
 
-        return [[
-            '        if ($data === null) {',
-            '            [$status, $body] = Errors::invalidInput(' . $this->q($command->name) . ');',
-            '',
-            '            return new JsonResponse($body, $status);',
-            '        }',
-        ], [
-            '        $types = [' . implode(', ', $types) . '];',
-            '        if (($misfit = Payload::check($data, $types)) !== null) {',
-            '            [$status, $body] = Errors::invalidInput(' . $this->q($command->name) . ', $misfit[0], $misfit[1]);',
-            '',
-            '            return new JsonResponse($body, $status);',
-            '        }',
-        ]];
+        return $schema;
     }
 
-    /** A field's type as the runtime checks it: the JSON type, with its item type or its properties' types when the model gives them. */
-    private function typeLiteral(Field $field): string
+    /**
+     * @param array<string, mixed> $schema
+     * @return array<string, mixed> the parts of a schema that say what a value may be
+     */
+    private static function checked(array $schema): array
     {
-        if ($field->jsonType === 'array' && $field->element !== null) {
-            return "['array', " . $this->typeLiteral($field->element) . ']';
+        $out = array_intersect_key($schema, ['type' => 1, 'required' => 1]) + (array_key_exists('default', $schema) ? ['default' => null] : []);
+        if (!is_string($out['type'] ?? null)) {
+            // a value of several types is open here; the door knows them
+            return array_diff_key($out, ['type' => 1]);
         }
-        if ($field->jsonType === 'object' && $field->nested !== []) {
-            return "['object', [" . implode(', ', array_map(fn (Field $p): string => $this->q($p->name) . ' => ' . $this->typeLiteral($p), $field->nested)) . ']]';
+        if (is_array($schema['items'] ?? null)) {
+            $out['items'] = self::checked($schema['items']);
+        }
+        if (is_array($schema['properties'] ?? null)) {
+            $out['properties'] = array_map(static fn (mixed $p): array => self::checked((array) $p), $schema['properties']);
         }
 
-        return $this->q($field->jsonType);
+        return $out;
     }
 
-    private function castFromPayload(Field $field): string
+    /** @param array<string, mixed> $schema */
+    private static function schemaLiteral(array $schema): string
     {
-        $key = $this->q($field->name);
-        $fallback = Types::defaultLiteral($field);
-
-        return match ($field->jsonType) {
-            'string' => '(string) ($data[' . $key . '] ?? ' . $fallback . ')',
-            'boolean' => '(bool) ($data[' . $key . '] ?? ' . $fallback . ')',
-            'integer' => '(int) ($data[' . $key . '] ?? ' . $fallback . ')',
-            'number' => '(float) ($data[' . $key . '] ?? ' . $fallback . ')',
-            default => '$data[' . $key . '] ?? null',
-        };
+        return Types::phpLiteral(array_filter($schema, static fn (mixed $part): bool => $part !== []));
     }
 
     // ---- Policy -> stream consumer (event reacts, dispatches a command) -----------
@@ -1628,130 +1226,193 @@ class SymfonyAdapter implements Adapter
     private function emitPolicies(GeneratedProject $project, string $ns, Model $model): void
     {
         foreach ($model->policies as $policy) {
-            $handleAgg = $model->aggregate($policy->handleContext, $policy->handleAggregate);
-            $emitAgg = $model->aggregate($policy->emitContext, $policy->emitAggregate);
-            if ($handleAgg === null || $emitAgg === null) {
-                continue;
-            }
-            $event = $handleAgg->event($policy->handleEvent);
-            $command = $this->commandOf($emitAgg, $policy->emitCommand);
-            if ($event === null || $command === null) {
-                continue;
-            }
-
-            $handleCtx = Str::studly($policy->handleContext);
-            $emitCtx = Str::studly($policy->emitContext);
-            $policyNs = $ns . '\\' . $emitCtx . '\\Policy';
+            $plan = Policies::plan($policy, $model);
             $class = Str::studly($policy->name) . 'Policy';
-            $handleEventsClass = Str::studly($handleAgg->name) . 'Events';
-            $cmdClass = Str::studly($command->name);
-            $aggClass = Str::studly($emitAgg->name);
-            $serviceProp = Str::camel($emitAgg->name) . 'Service';
-            $method = 'run' . Str::studly($command->name);
-            $handleIdKey = '$event->payload[' . $this->q(Str::camel($handleAgg->identityField)) . ']';
-            $targetIdName = Str::camel($policy->handleAggregate) . 'Id'; // e.g. requestId
-
-            // Map the emitted command's fields from the trigger event: the trigger
-            // aggregate's identity is exposed as <aggregate>Id, the rest by name.
-            // A declared mapping (proposal 0005) wins per field; the rest falls back to the
-            // convention below, which is what that proposal documents as the default.
-            $mapping = $policy->mapping === '' ? [] : Mapping::parse($policy->mapping);
-            $resolve = fn (string $name): string => '$event->payload[' . $this->q(Str::camel($name)) . ']';
-
-            $args = [];
-            foreach ($command->data as $field) {
-                if (isset($mapping[$field->name])) {
-                    // Same cast the fallback applies: a stored payload is an untyped array and the
-                    // command constructor is typed.
-                    $args[] = Types::payloadCast($field, Feel::compile($mapping[$field->name], $resolve)['php']);
-                } elseif ($field->name === $targetIdName) {
-                    $args[] = '(string) (' . $handleIdKey . " ?? '')";
-                } elseif ($event->data->has($field->name)) {
-                    $args[] = Types::payloadCast($field, '$event->payload[' . $this->q(Str::camel($field->name)) . ']');
-                } else {
-                    $args[] = Types::defaultLiteral($field);
+            $types = array_map(fn (array $handled): string => $this->q($handled[1]->type), $plan['handles']);
+            $sends = $targets = [];
+            foreach ($plan['handles'] as $n => [$aggregate, $event]) {
+                $sends[] = '            ' . $types[$n] . ' => [';
+                $targets[$n] = [];
+                foreach ($plan['emits'] as [$target, $command]) {
+                    $sends[] = '                [' . $this->q(self::commandType($command)) . ', [';
+                    foreach ($command->data as $field) {
+                        $entry = self::sentField($plan['mapping'], $aggregate, $event, $field);
+                        if ($entry !== null) {
+                            $sends[] = '                    ' . $entry . ',';
+                        }
+                    }
+                    $sends[] = '                ]],';
+                    $identity = $target->free ? null : $command->data->field($target->identityField);
+                    $value = $identity === null ? null : self::sentValue($plan['mapping'], $aggregate, $event, $identity);
+                    if ($value !== null) {
+                        $targets[$n][$value] = true;
+                    }
                 }
+                $sends[] = '            ],';
             }
-
-            $keyFn = 'key' . Str::studly($policy->name);
-            $onFn = 'on' . Str::studly($policy->name);
-            $targetId = Str::camel($emitAgg->identityField);
-            $mintsTarget = $command->lifecycle === Lifecycle::Create && !$command->data->has($emitAgg->identityField);
-            $keyBody = $mintsTarget
-                ? ['        return $event->subject;']
-                : [
-                    '        $id = $this->command($event)->' . $targetId . ';',
-                    '',
-                    "        return \$id === '' ? \$event->subject : " . $this->q($this->subjectRoot($emitAgg) . '/') . ' . $id;',
-                ];
-
+            $constraints = [];
+            foreach ($plan['constraints'] as ['name' => $name, 'node' => $node]) {
+                $constraints[] = '        if (!' . Feel::predicate($node, Mapping::field(...)) . ') {';
+                $constraints[] = '            return ' . $this->q($name) . ';';
+                $constraints[] = '        }';
+            }
+            $aggregates = array_unique(array_map(fn (array $handled): string => $this->subjectRoot($handled[0]), $plan['handles']));
             $uses = [
-                $ns . '\\' . $handleCtx . '\\Domain\\Event\\' . $handleEventsClass,
-                $ns . '\\' . $emitCtx . '\\Application\\' . $aggClass . 'Service',
-                $ns . '\\' . $emitCtx . '\\Domain\\Command\\' . $cmdClass,
+                $ns . '\\Shared\\Command\\Commands',
                 $ns . '\\Shared\\Errors',
                 $ns . '\\Shared\\EventStore\\EventConsumer',
+                $ns . '\\Shared\\EventStore\\Fields',
                 $ns . '\\Shared\\EventStore\\StoredEvent',
                 $ns . '\\Shared\\DomainViolation',
+                $ns . '\\Shared\\Http\\Payload',
                 $ns . '\\Shared\\Subscription\\Causation',
+                ...($plan['mapping'] !== [] || $constraints !== [] ? [$ns . '\\Shared\\Feel\\Feel'] : []),
             ];
+            $names = static fn (array $items): string => implode(', ', array_map(static fn (object $item): string => $item->name, array_column($items, 1)));
 
             $lines = [
                 '/**',
-                ' * Policy `' . $policy->name . '`: reacts to ' . $policy->handleEvent . ' by dispatching',
-                ' * ' . $policy->emitCommand . ' through the application service, from a durable cursor.',
+                ' * Policy `' . $policy->name . '`: ' . $names($plan['handles']) . ' sends ' . $names($plan['emits']) . ',',
+                ' * as any other sender does, from a durable cursor.',
                 ' */',
                 'final class ' . $class . ' implements EventConsumer',
                 '{',
-                '    public function __construct(private readonly ' . $aggClass . 'Service $' . $serviceProp . ')',
+                '    public function __construct(private readonly Commands $commands)',
                 '    {',
                 '    }',
                 '',
                 '    public function subjectRoot(): string',
                 '    {',
-                '        return ' . $this->q($this->subjectRoot($handleAgg)) . ';',
+                '        return ' . $this->q(count($aggregates) === 1 ? $aggregates[0] : '/') . ';',
                 '    }',
                 '',
                 '    public function types(): array',
                 '    {',
-                '        return [' . $handleEventsClass . '::' . $this->eventConst($event) . '];',
+                '        return [' . implode(', ', $types) . '];',
                 '    }',
                 '',
-                '    /** The lane of the reaction: its target subject, or the source subject when the command mints its target. */',
-                '    public function ' . $keyFn . '(StoredEvent $event): ?string',
+                ...$this->policyLane($policy->name, $types, array_map(static fn (array $t): array => array_map(strval(...), array_keys($t)), $targets)),
+                '',
+                '    public function on' . Str::studly($policy->name) . '(StoredEvent $event): void',
                 '    {',
-                ...$keyBody,
-                '    }',
-                '',
-                '    public function ' . $onFn . '(StoredEvent $event): void',
-                '    {',
-                '        if ($event->type !== ' . $handleEventsClass . '::' . $this->eventConst($event) . ') {',
-                '            return;',
-                '        }',
-                '',
-                '        $command = $this->command($event);',
-                '',
-                '        try {',
+                ...($constraints === [] ? [] : [
+                    '        $broken = self::broken($event);',
+                    '        if ($broken !== null) {',
+                    "            fwrite(STDERR, sprintf('INFO policy " . $policy->name . " event %s skipped, %s does not hold, the reaction is done%s', \$event->id, \$broken, PHP_EOL));",
+                    '',
+                    '            return;',
+                    '        }',
+                ]),
+                '        foreach (self::commands($event) as $index => [$type, $data]) {',
                 // the causation makes this reaction, handed in again after a crash or a lost answer, a no-op
-                '            $this->' . $serviceProp . '->' . $method . '($command, $event->correlationId, Causation::causationId(' . $this->q(self::subscriptionId('policy', $policy->name)) . ', $event->id));',
-                '        } catch (DomainViolation $e) {',
-                '            // a domain refusal is final after one send; a lost race retries, a refusal of the command itself counts',
-                '            if (!Errors::isRefusal($e)) {',
-                '                throw $e;',
+                '            $causation = Causation::causationId(' . $this->q(self::subscriptionId('policy', $policy->name)) . ', $event->id, $index);',
+                '            try {',
+                '                $this->commands->route($type, Payload::of($data), $causation, $causation);',
+                '            } catch (DomainViolation $e) {',
+                '                // a domain refusal is final after one send; a lost race retries, a refusal of the command itself counts',
+                '                if (!Errors::isRefusal($e)) {',
+                '                    throw $e;',
+                '                }',
+                "                fwrite(STDERR, sprintf('WARNING policy " . $policy->name . " command %s refused: %s%s', \$causation, \$e->getMessage(), PHP_EOL));",
                 '            }',
-                "            fwrite(STDERR, sprintf('ERROR policy " . $policy->name . " command %s refused: %s%s', Causation::causationId(" . $this->q(self::subscriptionId('policy', $policy->name)) . ", \$event->id), \$e->getMessage(), PHP_EOL));",
                 '        }',
                 '    }',
                 '',
-                '    private function command(StoredEvent $event): ' . $cmdClass,
+                '    /** @return list<array{string, array<string, mixed>}> what the policy sends for an event, in the order of the model */',
+                '    private static function commands(StoredEvent $event): array',
                 '    {',
-                '        return new ' . $cmdClass . '(' . implode(', ', $args) . ');',
+                '        return match ($event->type) {',
+                ...$sends,
+                '            default => [],',
+                '        };',
                 '    }',
+                ...($constraints === [] ? [] : [
+                    '',
+                    '    /** The first constraint that is not true for the event. */',
+                    '    private static function broken(StoredEvent $event): ?string',
+                    '    {',
+                    ...$constraints,
+                    '',
+                    '        return null;',
+                    '    }',
+                ]),
                 '}',
             ];
 
-            $project->add('src/' . $emitCtx . '/Policy/' . $class . '.php', $this->phpFile($policyNs, $uses, $lines));
+            $project->add('src/' . Str::studly(self::policyContext($policy)) . '/Policy/' . $class . '.php', $this->phpFile($ns . '\\' . Str::studly(self::policyContext($policy)) . '\\Policy', $uses, $lines));
         }
+    }
+
+    /** The context a policy is filed under: the one of its first command. */
+    public static function policyContext(Policy $policy): string
+    {
+        return $policy->emits[0]->boundedContext;
+    }
+
+    /**
+     * The lane of the reaction: events that act on one aggregate are handled in store order (1002 section 9).
+     *
+     * @param list<string> $types
+     * @param list<list<string>> $targets per type the ids its commands act on, as PHP
+     * @return list<string>
+     */
+    private function policyLane(string $policy, array $types, array $targets): array
+    {
+        $head = '    public function key' . Str::studly($policy) . '(StoredEvent $event): ?string';
+        if (max(array_map(count(...), $targets)) > 1) {
+            return ['    /** One event acts on several aggregates, so the events are handled one after the other. */', $head, '    {', '        return ' . $this->q($policy) . ';', '    }'];
+        }
+        if (array_filter($targets) === []) {
+            return ['    /** Every command mints its target, a subject no other event acts on: order holds per source subject. */', $head, '    {', '        return $event->subject;', '    }'];
+        }
+        $arms = [];
+        foreach ($targets as $n => $of) {
+            $arms[] = $of === [] ? '' : '            ' . $types[$n] . ' => ' . $of[0] . ',';
+        }
+
+        return [
+            '    /** The aggregate the command acts on, or the source subject when the command mints its target. */',
+            $head,
+            '    {',
+            '        $id = match ($event->type) {',
+            ...array_values(array_filter($arms)),
+            '            default => null,',
+            '        };',
+            '',
+            '        return is_string($id) ? $id : $event->subject;',
+            '    }',
+        ];
+    }
+
+    /** @param array<string, array<string, mixed>> $mapping */
+    private static function sentValue(array $mapping, Aggregate $aggregate, Event $event, Field $field): ?string
+    {
+        if (isset($mapping[$field->name])) {
+            return Mapping::value($mapping[$field->name]);
+        }
+        $given = $mapping !== [] ? null : Policies::conventional($aggregate, $event, $field->name);
+
+        return $given === null ? null : Mapping::field($given->name);
+    }
+
+    /**
+     * What an event gives a field of the command: by the mapping (0005), else by the convention of names. A field that
+     * gets nothing is left out, so the default of its schema applies.
+     *
+     * @param array<string, array<string, mixed>> $mapping
+     */
+    private static function sentField(array $mapping, Aggregate $aggregate, Event $event, Field $field): ?string
+    {
+        if (isset($mapping[$field->name])) {
+            return Mapping::entry($field->name, Mapping::value($mapping[$field->name]), $field);
+        }
+        $given = $mapping !== [] ? null : Policies::conventional($aggregate, $event, $field->name);
+        if ($given === null) {
+            return null;
+        }
+        $name = Str::camel($given->name);
+
+        return '...Fields::stated($event->payload, ' . var_export($name, true) . ($name === $field->name ? '' : ', ' . var_export($field->name, true)) . ')';
     }
 
     // ---- Worker role: one lane per subscription, under the failure rule ------------
@@ -1778,17 +1439,8 @@ class SymfonyAdapter implements Adapter
             }
         }
         foreach ($model->policies as $policy) {
-            $handleAgg = $model->aggregate($policy->handleContext, $policy->handleAggregate);
-            $emitAgg = $model->aggregate($policy->emitContext, $policy->emitAggregate);
-            if (
-                $handleAgg === null || $emitAgg === null
-                || $handleAgg->event($policy->handleEvent) === null
-                || $this->commandOf($emitAgg, $policy->emitCommand) === null
-            ) {
-                continue;
-            }
             $out[] = [
-                'class' => $ns . '\\' . Str::studly($policy->emitContext) . '\\Policy\\' . Str::studly($policy->name) . 'Policy',
+                'class' => $ns . '\\' . Str::studly(self::policyContext($policy)) . '\\Policy\\' . Str::studly($policy->name) . 'Policy',
                 'prop' => Str::camel($policy->name) . 'Policy',
                 'short' => Str::studly($policy->name) . 'Policy',
                 'id' => self::subscriptionId('policy', $policy->name),
@@ -1873,17 +1525,13 @@ class SymfonyAdapter implements Adapter
         foreach ($model->boundedContexts as $context) {
             foreach ($context->aggregates as $aggregate) {
                 foreach ($aggregate->events as $event) {
-                    $fields = [];
-                    foreach ($event->data as $field) {
-                        $fields[] = $this->q(Str::camel($field->name)) . ' => ' . $this->typeLiteral($field);
-                    }
-                    $entries[$event->type] = '        ' . $this->q($event->type) . ' => [' . implode(', ', $fields) . '],';
+                    $entries[$event->type] = '        ' . $this->q($event->type) . ' => ' . self::schemaLiteral(self::schemaOf($event->data, Str::camel(...))) . ',';
                 }
             }
         }
         ksort($entries);
         $project->add('src/Shared/EventStore/EventTypes.php', $this->phpFile($ns . '\\Shared\\EventStore', [], [
-            '/** Every event type of the model with its fields\' JSON types: what a stored event must fit to be read. */',
+            '/** The JSON Schema of every event type of the model: what a stored event must fit to be read. */',
             'final class EventTypes',
             '{',
             '    public const FIELDS = [',
@@ -1894,21 +1542,23 @@ class SymfonyAdapter implements Adapter
     }
 
     /**
-     * One lane: a projector or a policy reading the store from its durable cursor. Decoding an event,
-     * and handling it, are steps under the failure rule; a type it does not take is passed over.
+     * The command that runs subscriptions under the one runner: projections, policies and outbound handlers.
+     *
+     * @param list<string> $handlers
      */
-    private function emitObserveWorker(GeneratedProject $project, string $ns, Model $model): void
+    private function emitObserveWorker(GeneratedProject $project, string $ns, Model $model, array $handlers): void
     {
-        $consumers = $this->consumers($ns, $model);
         $uses = [
-            $ns . '\\Shared\\EventStore\\EventConsumer',
             $ns . '\\Shared\\EventStore\\EventSchema',
+            $ns . '\\Shared\\EventStore\\EventStore',
             $ns . '\\Shared\\EventStore\\EventStream',
             $ns . '\\Shared\\EventStore\\EventTypes',
-            $ns . '\\Shared\\Subscription\\Fanout',
-            $ns . '\\Shared\\Subscription\\FailureRule',
+            $ns . '\\Shared\\EventStore\\StoredEvent',
+            $ns . '\\Shared\\Subscription\\Feed',
             $ns . '\\Shared\\Subscription\\MongoSubscriptions',
-            $ns . '\\Shared\\Subscription\\Registry',
+            $ns . '\\Shared\\Subscription\\Pool',
+            $ns . '\\Shared\\Subscription\\Runner',
+            $ns . '\\Shared\\Subscription\\Subscription',
             'Symfony\\Component\\Console\\Attribute\\AsCommand',
             'Symfony\\Component\\Console\\Command\\Command',
             'Symfony\\Component\\Console\\Input\\InputArgument',
@@ -1916,24 +1566,31 @@ class SymfonyAdapter implements Adapter
             'Symfony\\Component\\Console\\Output\\OutputInterface',
         ];
         $ctorArgs = [
+            '        private readonly EventStore $eventStore,',
             '        private readonly EventStream $stream,',
             '        private readonly MongoSubscriptions $subscriptions,',
         ];
-        $map = [];
-        foreach ($consumers as $consumer) {
+        $list = [];
+        foreach ($this->consumers($ns, $model) as $consumer) {
             $uses[] = $consumer['class'];
             $ctorArgs[] = '        private readonly ' . $consumer['short'] . ' $' . $consumer['prop'] . ',';
-            $prefix = $consumer['policy'] ? ['key', 'on'] : ['key', 'project'];
-            $map[] = '            ' . $this->q($consumer['id']) . ' => [$this->' . $consumer['prop'] . ', $this->' . $consumer['prop'] . '->' . $prefix[0] . $consumer['item'] . '(...), $this->' . $consumer['prop'] . '->' . $prefix[1] . $consumer['item'] . '(...)],';
+            $of = '$this->' . $consumer['prop'];
+            $handle = ($consumer['policy'] ? 'on' : 'project') . $consumer['item'];
+            $list[] = '            new Subscription(' . $this->q($consumer['id']) . ', ' . $of . '->subjectRoot(), ' . $of . '->types(), $check, ' . $of . '->key' . $consumer['item'] . '(...), ' . $of . '->' . $handle . '(...)),';
+        }
+        if ($handlers !== []) {
+            $uses[] = $ns . '\\Shared\\External\\ExternalCall';
+        }
+        foreach ($handlers as $handler) {
+            $uses[] = $ns . '\\External\\' . $handler;
+            $of = '$this->' . lcfirst($handler);
+            $ctorArgs[] = '        private readonly ' . $handler . ' $' . lcfirst($handler) . ',';
+            $list[] = '            ExternalCall::subscription(' . $of . ', $check),';
         }
 
         $lines = [
-            '/**',
-            ' * One lane of the worker role: a projector or a policy follows the store from its durable cursor',
-            ' * under the family failure rule. A failing event is retried, then halts the lane on it; only an',
-            ' * operator\'s `ops retry` or `ops skip` lets it go on.',
-            ' */',
-            '#[AsCommand(\'app:observe\', \'Run the projections and policies (all, or the ones named) against the event stream.\')]',
+            '/** The subscriptions of one process of the worker role, each from its durable cursor under the failure rule. */',
+            '#[AsCommand(\'app:observe\', \'Run the subscriptions (all, or the ones named).\')]',
             'final class ObserveCommand extends Command',
             '{',
             '    public function __construct(',
@@ -1949,44 +1606,32 @@ class SymfonyAdapter implements Adapter
             '',
             '    protected function execute(InputInterface $input, OutputInterface $output): int',
             '    {',
-            '        /** @var list<string> $ids */',
             '        $ids = (array) $input->getArgument(\'subscription\');',
-            '        /** @var array<string, array{0: EventConsumer, 1: \\Closure, 2: \\Closure}> $consumers */',
-            '        $consumers = [',
-            ...$map,
-            '        ];',
-            '        $ids = $ids === [] ? array_keys($consumers) : $ids;',
-            '        foreach ($ids as $id) {',
-            '            if (!isset($consumers[$id])) {',
-            '                $output->writeln(\'No subscription \' . $id);',
+            '        $subscriptions = array_values(array_filter($this->all(), static fn (Subscription $s): bool => $ids === [] || in_array($s->id, $ids, true)));',
+            '        if ($ids !== [] && count($subscriptions) !== count($ids)) {',
+            '            $output->writeln(\'ERROR not every subscription named is one of this app\');',
             '',
-            '                return Command::INVALID;',
-            '            }',
+            '            return Command::INVALID;',
             '        }',
             '        $log = static function (string $level, string $line) use ($output): void {',
-            "            if (\$level === 'debug' && getenv('LOG_LEVEL') !== 'debug') {",
-            '                return;',
+            "            if (\$level !== 'debug' || getenv('LOG_LEVEL') === 'debug') {",
+            '                $output->writeln(strtoupper($level) . \' \' . $line);',
             '            }',
-            '            $output->writeln(strtoupper($level) . \' \' . $line);',
             '        };',
-            '        $rule = new FailureRule(new Registry($this->subscriptions, $log), $log);',
-            '        $fanout = new Fanout($rule, $this->subscriptions, $log);',
-            '        foreach ($ids as $id) {',
-            '            [$consumer, $key, $handle] = $consumers[$id];',
-            '            $fanout->define(',
-            '                $id,',
-            '                $consumer->subjectRoot(),',
-            '                $consumer->types(),',
-            '                static fn (array $event) => EventSchema::decode($event, EventTypes::FIELDS),',
-            '                $handle,',
-            '                $key,',
-            '            );',
-            '        }',
-            '        // the lanes are forked before any store connection opens, then the stored state is read',
-            '        $fanout->forkLanes($this->subscriptions, $log);',
-            '        $fanout->start();',
+            '        $runner = new Runner($subscriptions, $this->subscriptions, $log);',
+            '        $runner->run(new Pool(Runner::PROCESSES, $runner->work(...), (new Feed($this->eventStore, $this->stream))->serve(...)));',
             '',
-            '        return $fanout->follow($this->stream);',
+            '        return Command::SUCCESS;',
+            '    }',
+            '',
+            '    /** @return list<Subscription> */',
+            '    private function all(): array',
+            '    {',
+            '        $check = static fn (array $event): StoredEvent => EventSchema::decode($event, EventTypes::FIELDS);',
+            '',
+            '        return [',
+            ...$list,
+            '        ];',
             '    }',
             '}',
         ];
@@ -2018,8 +1663,13 @@ class SymfonyAdapter implements Adapter
             $ns . '\\Shared\\Ops\\BootRefused',
             $ns . '\\Shared\\Ops\\Heartbeat',
             $ns . '\\Shared\\Ops\\Supervisor',
-            $ns . '\\Shared\\Process\\MongoProcessStore',
+            $ns . '\\Shared\\Ops\\WorkerBeat',
+            $ns . '\\Shared\\Process\\Instances',
+            $ns . '\\Shared\\Rows\\ReadTable',
+            $ns . '\\Shared\\Rows\\ReadTables',
+            $ns . '\\Shared\\Subscription\\Feed',
             $ns . '\\Shared\\Subscription\\MongoSubscriptions',
+            $ns . '\\Shared\\Subscription\\StoreFailure',
             'MongoDB\\Database',
             'Symfony\\Component\\Console\\Attribute\\AsCommand',
             'Symfony\\Component\\Console\\Command\\Command',
@@ -2030,6 +1680,7 @@ class SymfonyAdapter implements Adapter
             '        private readonly EventStore $eventStore,',
             '        private readonly Database $database,',
             '        private readonly MongoSubscriptions $subscriptions,',
+            '        private readonly ReadTables $tables,',
         ];
         foreach ($projectors as $projector) {
             $uses[] = $projector['class'];
@@ -2038,27 +1689,36 @@ class SymfonyAdapter implements Adapter
         $lanes = [];
         if ($consumers !== []) {
             // one process follows the store for every projection and policy: one feed connection, one pool of lanes
-            $lanes[] = '            \'subscriptions\' => [PHP_BINARY, \'bin/console\', \'app:observe\'],';
+            $lanes[] = '            \'subscriptions\' => [PHP_BINARY, \'bin/console\', \'app:observe\', ' . implode(', ', array_map(fn (array $c): string => $this->q($c['id']), $consumers)) . '],';
         }
-        if ($managers !== [] || $handlers !== []) {
+        if ($handlers !== []) {
+            // a provider that is slow to answer takes no process from the projections
+            $ids = array_map(static fn (string $h): string => self::subscriptionId('handler', $h), ExternalSpec::handlerNames($model));
+            $lanes[] = '            \'outbound\' => [PHP_BINARY, \'bin/console\', \'app:observe\', ' . implode(', ', array_map($this->q(...), $ids)) . '],';
+        }
+        if ($managers !== []) {
             $lanes[] = '            \'process\' => [PHP_BINARY, \'bin/console\', \'app:process-managers\'],';
         }
         $carry = [];
         foreach ($projectors as $projector) {
-            $carry[] = '        $this->subscriptions->carryOver(\'rows\', ' . $this->q($projector['id']) . ', $this->' . $projector['prop'] . '->lastPosition());';
+            $carry[] = '        $this->carryOver(' . $this->q($projector['id']) . ', $this->' . $projector['prop'] . '->lastPosition());';
         }
         foreach ($policies as $policy) {
-            $carry[] = '        $this->subscriptions->carryOver(' . $this->q((string) $policy['old']) . ', ' . $this->q($policy['id']) . ', $this->formerCursor(' . $this->q((string) $policy['old']) . '));';
+            $carry[] = '        $this->carryOver(' . $this->q($policy['id']) . ', $this->former(\'subscription_cursors\', ' . $this->q((string) $policy['old']) . ', \'subscriptions\', \'id\'));';
         }
         foreach ($managers as $manager) {
-            $carry[] = '        $this->subscriptions->carryOver(' . $this->q($manager) . ', ' . $this->q(self::subscriptionId('pm', $manager)) . ', $this->formerProcessFeed(' . $this->q($manager) . '));';
-            $carry[] = '        (new MongoProcessStore($this->database))->setup(' . $this->q($manager) . ');';
+            $carry[] = '        $this->carryOver(' . $this->q(self::subscriptionId('pm', $manager)) . ', $this->former(\'process_feed\', ' . $this->q($manager) . ', \'process_feed\', \'manager\'));';
+            $carry[] = '        (new Instances($this->database, ' . $this->q($manager) . '))->setup();';
         }
-        // every subscription holds its start before a lane reads, so a command the api takes once the worker is healthy is never missed
-        $carry[] = '        $head = $this->eventStore->head();';
-        foreach ($this->subscriptionEntries($model, $managers) as $entry) {
-            $carry[] = '        $this->subscriptions->ensure(' . $this->q($entry['id']) . ', ' . ($entry['start'] === 'beginning' ? '-1' : '$head') . ');';
-        }
+        $starts = array_map(fn (array $e): string => $this->q($e['id']) . ' => ' . $this->q($e['start']), $this->subscriptionEntries($model, $managers));
+        $carry[] = '        $this->subscriptions->ensure([' . implode(', ', $starts) . '], function (): ?int {';
+        $carry[] = '            $head = $this->eventStore->head();';
+        $carry[] = '';
+        $carry[] = '            return $head < 0 ? null : $head;';
+        $carry[] = '        });';
+        $carry[] = '        foreach (Feed::compare($this->eventStore, $this->subscriptions->all([' . implode(', ', array_map(fn (array $e): string => $this->q($e['id']), $this->subscriptionEntries($model, $managers))) . '])) as $id => $wrong) {';
+        $carry[] = '            throw StoreFailure::misconfigured($id . \': \' . $wrong);';
+        $carry[] = '        }';
 
         $lines = [
             '#[AsCommand(\'app:worker\', \'The worker role: the subscriptions in one process, the process managers in another.\')]',
@@ -2076,54 +1736,64 @@ class SymfonyAdapter implements Adapter
             '        try {',
             '            $log = static fn (string $line) => $output->writeln($line);',
             '            BootCommand::probeStores($this->eventStore, $this->database, $log);',
-            // a schema the read store cannot take (a stale index under the same name) is refused like a wrong credential
-            '            Boot::probe([\'the read store\\\'s setup\' => function () use ($output): void {',
-            '                $this->subscriptions->setup();',
-            ...array_map(static fn (string $line): string => '        ' . $line, $carry),
-            '                foreach ([' . implode(', ', array_map(fn (array $p): string => '$this->' . $p['prop'], $projectors)) . '] as $projector) {',
-            '                    $rows = $projector->setup();',
-            '                    if ($rows > 0) {',
-            '                        $output->writeln($projector::class . \': words for \' . $rows . \' rows\');',
-            '                    }',
-            '                }',
-            '            }], $log, null, EventStore::classify(...));',
+            '            WorkerBeat::during(fn () => Boot::probe([\'readStore positions\' => $this->start(...)], $log), alive: false);',
+            '            WorkerBeat::during(fn () => Boot::probe([\'readStore rows\' => fn () => $this->upgrade($log)], $log), alive: true);',
             '        } catch (BootRefused $e) {',
             '            $output->writeln($e->getMessage());',
             '',
-            '            return Boot::MISCONFIGURED;',
+            '            return $e->getCode();',
             '        }',
             // the lanes hold the store connections; this process only watches them
             '        $this->eventStore->close();',
             '',
             '        return (new Supervisor([',
             ...$lanes,
-            '        ], static fn (string $line) => $output->writeln(\'[worker] \' . $line)))->run();',
+            '        ], static fn (string $line) => $output->writeln(\'[worker] \' . $line), chores: [',
+            '            [\'the heartbeat in the read store\', WorkerBeat::EVERY_MS, WorkerBeat::store(...)],',
+            '            [\'the sweep of old deletes\', ReadTable::DELETED_SWEEP_MS, $this->forgetDeletes(...)],',
+            '        ]))->run();',
             '    }',
             '',
-            '    /** A policy\'s cursor under its former id: in the cursor collection, or in the former engine\'s table. */',
-            '    private function formerCursor(string $id): ?int',
+            '    /** Gives every subscription its start, before the api takes a command that one of them would miss. */',
+            '    public function start(): void',
             '    {',
-            '        $doc = $this->database->selectCollection(\'subscription_cursors\')->findOne([\'_id\' => $id]);',
-            '        if ($doc !== null) {',
-            '            return (int) $doc[\'position\'];',
-            '        }',
-            '',
-            '        return $this->eventStore->formerPosition(\'subscriptions\', \'id\', $id);',
+            ...$carry,
             '    }',
             '',
-            '    private function formerProcessFeed(string $manager): ?int',
+            '    /** @param \Closure(string): void $log */',
+            '    public function upgrade(\Closure $log): void',
             '    {',
-            '        $doc = $this->database->selectCollection(\'process_feed\')->findOne([\'_id\' => $manager]);',
-            '        if ($doc !== null) {',
-            '            return (int) $doc[\'position\'];',
+            '        foreach ($this->tables->all() as $table) {',
+            '            $table->upgrade($log);',
             '        }',
+            '    }',
             '',
-            '        return $this->eventStore->formerPosition(\'process_feed\', \'manager\', $manager);',
+            '    private function forgetDeletes(): void',
+            '    {',
+            '        foreach ($this->tables->all() as $table) {',
+            '            $table->forgetDeletes();',
+            '        }',
+            '    }',
+            '',
+            '    /** A position an older release kept elsewhere, once: a subscription that has a document keeps its own. */',
+            '    private function carryOver(string $id, ?int $position): void',
+            '    {',
+            '        if ($position !== null && $position >= 0 && $this->subscriptions->find($id) === null) {',
+            '            $this->subscriptions->carryOver($id, $position);',
+            '        }',
+            '    }',
+            '',
+            '    private function former(string $collection, string $id, string $table, string $column): ?int',
+            '    {',
+            '        $doc = $this->database->selectCollection($collection)->findOne([\'_id\' => $id]);',
+            '',
+            '        return $doc !== null ? (int) $doc[\'position\'] : $this->eventStore->formerPosition($table, $column, $id);',
             '    }',
             '}',
         ];
         $project->add('src/Shared/Console/WorkerCommand.php', $this->phpFile($ns . '\\Shared\\Console', array_values(array_unique($uses)), $lines));
 
+        $callLog = $model->externalSystems['catalog'] !== [];
         $boot = [
             '#[AsCommand(\'app:boot\', \'The boot probes and the event store\\\'s setup: exits non-zero on a configuration error.\')]',
             'final class BootCommand extends Command',
@@ -2131,39 +1801,50 @@ class SymfonyAdapter implements Adapter
             '    public function __construct(',
             '        private readonly EventStore $eventStore,',
             '        private readonly Database $database,',
+            '        private readonly ReadTables $tables,',
             '    ) {',
             '        parent::__construct();',
             '    }',
             '',
             '    protected function execute(InputInterface $input, OutputInterface $output): int',
             '    {',
+            '        $log = static fn (string $line) => $output->writeln($line);',
             '        try {',
-            '            self::probeStores($this->eventStore, $this->database, static fn (string $line) => $output->writeln($line));',
+            '            self::probeStores($this->eventStore, $this->database, $log);',
+            '            Boot::probe([\'readStore indexes\' => function (): void {',
+            '                foreach ($this->tables->all() as $table) {',
+            '                    $table->ensureIndexes();',
+            '                }',
+            ...($callLog ? ['                Rows::ensureCollection($this->database, MongoCallLog::COLLECTION);'] : []),
+            '            }], $log);',
             '        } catch (BootRefused $e) {',
             '            $output->writeln($e->getMessage());',
             '',
-            '            return Boot::MISCONFIGURED;',
+            '            return $e->getCode();',
             '        }',
             '',
             '        return Command::SUCCESS;',
             '    }',
             '',
             '    /**',
-            '     * Every store reached with this role\'s credential, then the event store\'s table: a role that',
+            '     * Every store reached with this role\'s credential, the event store with its table made: a role that',
             '     * finds its tables gone creates them, as on a fresh install.',
             '     *',
             '     * @throws BootRefused',
             '     */',
             '    public static function probeStores(EventStore $eventStore, Database $database, \\Closure $log): void',
             '    {',
+            ...(isset($this->seam->environment('')['DATABASE_URL']) ? ['        Boot::needPassword(\'DATABASE_URL\');'] : []),
             '        Boot::probe([',
-            '            \'the event store\' => static fn () => $eventStore->probe(),',
+            '            \'eventStore\' => static function () use ($eventStore): void {',
+            '                $eventStore->setup(array_keys(array_merge(' . ($consulted === [] ? '[]' : implode(', ', $consulted)) . ')));',
+            '                $eventStore->probe();',
+            '            },',
             // a ping needs no credential; listing the app's collections does
-            '            \'the read store\' => static function () use ($database): void {',
+            '            \'readStore\' => static function () use ($database): void {',
             '                iterator_to_array($database->listCollectionNames());',
             '            },',
-            '        ], $log, null, EventStore::classify(...));',
-            '        Boot::probe([\'the event store\\\'s setup\' => static fn () => $eventStore->setup(array_keys(array_merge(' . ($consulted === [] ? '[]' : implode(', ', $consulted)) . ')))], $log, null, EventStore::classify(...));',
+            '        ], $log);',
             '    }',
             '}',
         ];
@@ -2171,6 +1852,8 @@ class SymfonyAdapter implements Adapter
             $ns . '\\Shared\\EventStore\\EventStore',
             $ns . '\\Shared\\Ops\\Boot',
             $ns . '\\Shared\\Ops\\BootRefused',
+            ...($callLog ? [$ns . '\\Shared\\External\\MongoCallLog', $ns . '\\Shared\\Rows\\Rows'] : []),
+            $ns . '\\Shared\\Rows\\ReadTables',
             'MongoDB\\Database',
             'Symfony\\Component\\Console\\Attribute\\AsCommand',
             'Symfony\\Component\\Console\\Command\\Command',
@@ -2267,18 +1950,7 @@ class SymfonyAdapter implements Adapter
             $lines[] = '        $state->evolve(' . $eventsClass . '::' . $this->eventConst($ev) . ', ' . $this->dataLiteral($ev, $example->data) . ');';
         }
 
-        $callArgs = ['$state', 'new ' . Str::studly($command->name) . '(' . implode(', ', $this->testCommandArgs($aggregate, $scenario, $command, $event)) . ')'];
-        $guard = $this->commandGuard($aggregate, $command);
-        if ($command->lifecycle !== Lifecycle::Create) {
-            // A temporal guard adds a clock parameter; pass a fixed far-future value
-            // so it never masks the transition/state guard the scenario is testing.
-            if ($guard['usesToday']) {
-                $callArgs[] = "'2099-01-01'";
-            }
-            if ($guard['usesNow']) {
-                $callArgs[] = "'2099-01-01T00:00:00+00:00'";
-            }
-        }
+        $callArgs = ['$state', 'new ' . Str::studly($command->name) . '(' . $this->scenarioCommand($scenario, $command, $event) . ')'];
         $call = $aggClass . '::' . $fn . '(' . implode(', ', $callArgs) . ')';
 
         if ($scenario->isRejection()) {
@@ -2306,15 +1978,16 @@ class SymfonyAdapter implements Adapter
                 $expected[] = [$ev, $example];
             }
         }
-        $lines[] = '        self::assertCount(' . count($expected) . ', $events);';
+        $lines[] = '        self::assertCount(' . count($scenario->thenEvents) . ', $events);';
         foreach ($expected as $i => [$ev, $example]) {
             $lines[] = '        self::assertSame(' . $eventsClass . '::' . $this->eventConst($ev) . ', $events[' . $i . ']->type);';
             foreach ($ev->data as $field) {
                 if (!array_key_exists($field->name, $example->data)) {
                     continue;
                 }
-                $lines[] = '        self::assertSame(' . var_export($example->data[$field->name], true)
-                    . ', $events[' . $i . ']->data[' . $this->q(Str::camel($field->name)) . ']);';
+                $wanted = Types::phpLiteral($example->data[$field->name]);
+                $lines[] = '        self::' . (str_contains($wanted, '(object)') ? 'assertEquals(' : 'assertSame(') . $wanted
+                    . ', $events[' . $i . ']->data[' . $this->q(Str::camel($field->name)) . '] ?? null);';
             }
         }
         $lines[] = '    }';
@@ -2322,8 +1995,8 @@ class SymfonyAdapter implements Adapter
         return $lines;
     }
 
-    /** The command constructor arguments of a scenario, in command-schema order. */
-    private function testCommandArgs(Aggregate $aggregate, Scenario $scenario, Command $command, Event $event): array
+    /** The data of the command of a scenario: what it states, and for a create what its event must hold. */
+    private function scenarioCommand(Scenario $scenario, Command $command, Event $event): string
     {
         $createSource = [];
         if ($command->lifecycle === Lifecycle::Create) {
@@ -2335,29 +2008,30 @@ class SymfonyAdapter implements Adapter
             }
         }
 
-        $args = [];
+        $parts = [];
         foreach ($command->data as $field) {
-            $value = $scenario->commandData[$field->name] ?? $createSource[$field->name] ?? null;
-            $args[] = $value === null && !array_key_exists($field->name, $scenario->commandData)
-                ? Types::defaultLiteral($field)
-                : var_export($value, true);
+            $stated = array_key_exists($field->name, $scenario->commandData) ? $scenario->commandData : $createSource;
+            if (array_key_exists($field->name, $stated)) {
+                $parts[] = $this->q($field->name) . ' => ' . Types::phpLiteral($stated[$field->name]);
+            } elseif ($field->hasDefault) {
+                $parts[] = $this->q($field->name) . ' => ' . Types::defaultLiteral($field);
+            }
         }
 
-        return $args;
+        return '[' . implode(', ', $parts) . ']';
     }
 
-    /** A `['key' => value, ...]` payload literal over an event's schema (camelCase keys). */
+    /** The payload of an example event, with the fields it states (camelCase keys). */
     private function dataLiteral(Event $event, array $data): string
     {
         $parts = [];
         foreach ($event->data as $field) {
-            $value = array_key_exists($field->name, $data)
-                ? var_export($data[$field->name], true)
-                : Types::defaultLiteral($field);
-            $parts[] = $this->q(Str::camel($field->name)) . ' => ' . $value;
+            if (array_key_exists($field->name, $data)) {
+                $parts[] = $this->q(Str::camel($field->name)) . ' => ' . Types::phpLiteral($data[$field->name]);
+            }
         }
 
-        return $parts === [] ? '[]' : '[' . implode(', ', $parts) . ']';
+        return '[' . implode(', ', $parts) . ']';
     }
 
     /** The aggregate id a scenario operates on: command data, else the then/given events. */
@@ -2381,7 +2055,7 @@ class SymfonyAdapter implements Adapter
         return '';
     }
 
-    // ---- 0004 domain-console contract (dev-only surface) ----------------------------
+    // ---- 1003 domain-console contract (dev-only surface) ----------------------------
 
     /** @param array<string, mixed> $options */
     private function emitDevEndpoint(GeneratedProject $project, string $ns, Model $model, array $options): void
@@ -2396,9 +2070,8 @@ class SymfonyAdapter implements Adapter
             'Symfony\\Component\\Routing\\Attribute\\Route',
         ], [
             '/**',
-            ' * Dev-only window onto the app for an external domain console (0004): the',
-            ' * model catalog, the authoring BPMN and the raw event stream. Not part of',
-            ' * the domain API — never expose it in production.',
+            ' * The window onto the app for an external domain console (1003): the model catalog, the',
+            ' * authoring BPMN and the raw event stream. DevConsole answers 404 unless it is on.',
             ' */',
             'final class DevController extends AbstractController',
             '{',
@@ -2442,13 +2115,13 @@ class SymfonyAdapter implements Adapter
         $project->add('bin/role', FrankenPhp::roleScript($this->seam->storeServer()));
         $project->add('bin/ops', FrankenPhp::opsScript());
         $project->add('compose.yaml', $this->composeYaml($appName));
-        $project->add('.dockerignore', "vendor/\nvar/\n.env.local\n");
-        $project->add('.env', $this->dotEnv($appName));
+        $project->add('compose.override.yaml', LocalStack::composeOverride($this->seam));
+        $project->add('.dockerignore', "vendor/\nvar/\n.env*\ncompose*.yaml\n");
         $project->add('Makefile', $this->makefile());
         $project->add('bin/console', $this->binConsole($appName));
         $project->add('public/index.php', $this->publicIndex($appName));
         $project->add('src/Kernel.php', $this->kernel());
-        $project->add('src/Shared/Errors.php', $this->errorsModule($ns, $model->boundaries !== []));
+        $project->add('src/Shared/Errors.php', $this->errorsModule($ns));
         $project->add('src/Shared/DomainViolation.php', $this->phpFile($ns . '\\Shared', [], [
             '/** Base for domain-rule violations (state machine + guards). Mapped to HTTP 409. */',
             'abstract class DomainViolation extends \\RuntimeException',
@@ -2523,9 +2196,9 @@ class SymfonyAdapter implements Adapter
             '/** A caller-assigned id both stores cannot address: the input is refused before any write. */',
             'final class InvalidId extends DomainViolation',
             '{',
-            '    public function __construct(public readonly string $id)',
+            "    public function __construct(string \$message = 'The id may only hold ASCII letters, digits, underscore and hyphen')",
             '    {',
-            "        parent::__construct('The id may only hold letters, digits, _ and -');",
+            '        parent::__construct($message);',
             '    }',
             '',
             "    public function errorCode(): string",
@@ -2534,9 +2207,9 @@ class SymfonyAdapter implements Adapter
             '    }',
             '}',
         ]));
+        $project->add('src/Shared/InvariantViolation.php', Boundaries::invariantViolation($ns));
         $project->add('src/Shared/ConcurrencyViolation.php', $this->phpFile($ns . '\\Shared', [], ConcurrencySpec::concurrencyViolation()));
         $project->add('src/Shared/SubjectNotPristine.php', $this->phpFile($ns . '\\Shared', [], ConcurrencySpec::subjectNotPristine()));
-        $project->add('src/Shared/Http/CorsSubscriber.php', $this->corsSubscriber($ns));
         $project->add('src/Shared/Mongo/MongoFactory.php', $this->mongoFactory());
         $project->add('config/bundles.php', $this->bundles());
         $project->add('config/packages/framework.yaml', $this->frameworkYaml());
@@ -2551,6 +2224,7 @@ class SymfonyAdapter implements Adapter
         $name = preg_replace('/[^a-z0-9-]+/', '-', strtolower($appName)) ?? 'app';
         $require = [
             'php' => '>=8.2',
+            'ext-curl' => '*',
             'ext-mongodb' => '*',
             'mongodb/mongodb' => '^2.0',
             'nyholm/psr7' => '^1.8',
@@ -2558,7 +2232,6 @@ class SymfonyAdapter implements Adapter
             'open-telemetry/exporter-otlp' => '^1.6',
             'open-telemetry/sdk' => '^1.18',
             'symfony/console' => '^7.0',
-            'symfony/dotenv' => '^7.0',
             'symfony/framework-bundle' => '^7.0',
             'symfony/http-client' => '^7.0',
             'symfony/runtime' => '^7.4',
@@ -2589,24 +2262,30 @@ class SymfonyAdapter implements Adapter
     {
         $name = preg_replace('/[^a-z0-9-]+/', '-', strtolower($appName)) ?? 'app';
         $store = $this->seam->serviceName();
+        $secretName = $this->seam->secret()['name'];
+        $secret = '${' . $secretName . ':-}';
         $env = '';
-        foreach (['APP_ENV' => 'prod', 'APP_DEBUG' => '"0"', ...$this->seam->environment($appName), 'MONGO_URL' => 'mongodb://readstore:27017', 'MONGO_DB' => self::READ_DATABASE, 'APP_CPUS' => (string) self::APP_CPUS] as $key => $value) {
+        foreach (['APP_ENV' => 'prod', 'APP_DEBUG' => '"0"', ...$this->seam->environment($secret), 'MONGO_URL' => 'mongodb://readstore:27017', 'MONGO_DB' => self::READ_DATABASE, 'APP_CPUS' => (string) self::APP_CPUS] as $key => $value) {
             $env .= '      ' . $key . ': ' . (str_starts_with($value, '"') ? $value : '"' . $value . '"') . "\n";
+        }
+        foreach (($this->model === null ? [] : Wiring::plan($this->model)['env']) as $setting) {
+            $env .= '      ' . $setting . ': "${' . $setting . ":-}\"\n";
         }
         $depends = "      " . $store . ":\n        condition: service_healthy\n      readstore:\n        condition: service_healthy\n";
         // both roles name one tag, so the second build is the first one's cache and both run the same digest
         $image = '${COMPOSE_PROJECT_NAME:-' . $name . '}-app';
         // the same CPU and memory budget for every app container of the family
-        $limits = '    cpus: "' . self::APP_CPUS . "\"\n    mem_limit: 1g\n";
+        $limits = '    cpus: "' . self::APP_CPUS . "\"\n    mem_limit: 1g\n    # both end by themselves within 9 s\n    stop_grace_period: 15s\n";
 
         return "# Generated stack: " . $store . " (the event store), readstore (MongoDB: read models, cursors, statuses, process instances), api and worker: one image in two roles.\n"
+            . "# To deploy: `docker compose -f compose.yaml up -d` with " . $secretName . " in the environment or in a file .env.\n"
+            . "# It publishes the api only. MongoDB has no login: whoever is in this compose network can read and write it.\n"
             . "services:\n"
-            . $this->seam->composeService($appName)
+            . rtrim($this->seam->composeService($secret), "\n")
+            . "\n    # compose starts nothing without this variable; a plain \${NAME:?} would stop the local stack too\n    secrets: [eventstore]\n\n"
             . <<<'YAML'
               readstore:
                 image: mongo:7
-                ports:
-                  - "27018:27017"
                 volumes:
                   - mongo-data:/data/db
                 restart: unless-stopped
@@ -2634,21 +2313,8 @@ class SymfonyAdapter implements Adapter
             . "      # every second while it starts, every 30 s once it runs (Docker Engine 25 or later)\n"
             . "      interval: 30s\n      timeout: 5s\n      retries: 3\n      start_period: 120s\n      start_interval: 1s\n"
             . "    restart: unless-stopped\n\n"
-            . "# Domain console: this stack serves the 0004 dev contract (/_dev/*); point the\n"
-            . "# esdm-vue-reader viewer at http://localhost:8080 for commands, read models and events.\n\n"
-            . "volumes:\n  " . $this->seam->volume() . ":\n  mongo-data:\n";
-    }
-
-    private function dotEnv(string $appName): string
-    {
-        $lines = ['APP_ENV=prod', 'APP_DEBUG=0', 'APP_SECRET=2f1c0d9e8b7a6f5e4d3c2b1a09f8e7d6'];
-        foreach ($this->seam->environment($appName) as $key => $value) {
-            $lines[] = $key . '=' . $value;
-        }
-        $lines[] = 'MONGO_URL=mongodb://readstore:27017';
-        $lines[] = 'MONGO_DB=' . self::READ_DATABASE;
-
-        return implode("\n", $lines) . "\n";
+            . "volumes:\n  " . $this->seam->volume() . ":\n  mongo-data:\n\n"
+            . "secrets:\n  eventstore:\n    environment: " . $secretName . "\n";
     }
 
     private function makefile(): string
@@ -2684,6 +2350,8 @@ class SymfonyAdapter implements Adapter
         use App\Shared\Ops\Telemetry;
         use Symfony\Bundle\FrameworkBundle\Console\Application;
 
+        // the settings are in the environment of the container only
+        $_SERVER['APP_RUNTIME_OPTIONS'] = ['disable_dotenv' => true];
         require_once dirname(__DIR__) . '/vendor/autoload_runtime.php';
 
         return static function (array $context): Application {
@@ -2704,6 +2372,8 @@ class SymfonyAdapter implements Adapter
         use App\Kernel;
         use App\Shared\Ops\Telemetry;
 
+        // the settings are in the environment of the container only
+        $_SERVER['APP_RUNTIME_OPTIONS'] = ['disable_dotenv' => true];
         require_once dirname(__DIR__) . '/vendor/autoload_runtime.php';
 
         return static function (array $context): Kernel {
@@ -2735,44 +2405,6 @@ class SymfonyAdapter implements Adapter
         PHP;
     }
 
-    private function corsSubscriber(string $ns): string
-    {
-        return $this->phpFile($ns . '\\Shared\\Http', [
-            'Symfony\\Component\\EventDispatcher\\EventSubscriberInterface',
-            'Symfony\\Component\\HttpFoundation\\Response',
-            'Symfony\\Component\\HttpKernel\\Event\\RequestEvent',
-            'Symfony\\Component\\HttpKernel\\Event\\ResponseEvent',
-            'Symfony\\Component\\HttpKernel\\KernelEvents',
-        ], [
-            '/**',
-            ' * Dev-stack CORS so an external domain console (0004) can call the API',
-            ' * cross-origin. Production deployments should drop or restrict this.',
-            ' */',
-            'final class CorsSubscriber implements EventSubscriberInterface',
-            '{',
-            '    public static function getSubscribedEvents(): array',
-            '    {',
-            "        return [KernelEvents::REQUEST => ['onRequest', 250], KernelEvents::RESPONSE => 'onResponse'];",
-            '    }',
-            '',
-            '    public function onRequest(RequestEvent $event): void',
-            '    {',
-            "        if (\$event->getRequest()->getMethod() === 'OPTIONS') {",
-            "            \$event->setResponse(new Response('', Response::HTTP_NO_CONTENT));",
-            '        }',
-            '    }',
-            '',
-            '    public function onResponse(ResponseEvent $event): void',
-            '    {',
-            '        $headers = $event->getResponse()->headers;',
-            "        \$headers->set('Access-Control-Allow-Origin', '*');",
-            "        \$headers->set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');",
-            "        \$headers->set('Access-Control-Allow-Headers', 'Content-Type');",
-            '    }',
-            '}',
-        ]);
-    }
-
     private function mongoFactory(): string
     {
         return <<<'PHP'
@@ -2788,6 +2420,9 @@ class SymfonyAdapter implements Adapter
         /** Builds the read-model database; plain arrays keep the row shape explicit. */
         final class MongoFactory
         {
+            /** Each process has one connection and no pool, so the wait for a server is the wait for a connection. */
+            public const BOUNDS = ['serverSelectionTimeoutMS' => 5_000, 'serverSelectionTryOnce' => false, 'connectTimeoutMS' => 10_000, 'socketTimeoutMS' => 10_000];
+
             public function __construct(
                 private readonly string $url,
                 private readonly string $database,
@@ -2796,7 +2431,7 @@ class SymfonyAdapter implements Adapter
 
             public function create(): Database
             {
-                return (new Client($this->url))->selectDatabase($this->database, [
+                return (new Client($this->url, self::BOUNDS))->selectDatabase($this->database, [
                     'typeMap' => ['root' => 'array', 'document' => 'array', 'array' => 'array'],
                 ]);
             }
@@ -2821,7 +2456,6 @@ class SymfonyAdapter implements Adapter
     {
         return <<<'YAML'
         framework:
-            secret: '%env(APP_SECRET)%'
             http_method_override: false
             handle_all_throwables: true
             php_errors:
@@ -2842,18 +2476,24 @@ class SymfonyAdapter implements Adapter
         YAML;
     }
 
+    /** @return list<string> the names of the compiled process managers */
+    private static function managers(Model $model): array
+    {
+        return array_values(array_map(static fn (ProcessManager $pm): string => $pm->name, array_filter($model->processManagers, static fn (ProcessManager $pm): bool => $pm->feel)));
+    }
+
     private function servicesYaml(string $source): string
     {
         $sourceYaml = "'" . str_replace("'", "''", $source) . "'";
         $model = $this->model ?? throw new \LogicException('no model');
         // every subscription health lists: projections, policies, handlers and the process managers' feeds
         $handlers = '';
-        foreach ($this->subscriptionIds($model, array_map(static fn ($pm): string => $pm->name, ProcessSpec::compiled($model))) as $id) {
+        foreach ($this->subscriptionIds($model, self::managers($model)) as $id) {
             $handlers .= '                - ' . $id . "\n";
         }
         $managers = '';
-        foreach (ProcessSpec::compiled($model) as $pm) {
-            $managers .= "                - '" . str_replace("'", "''", $pm->name) . "'\n";
+        foreach (self::managers($model) as $name) {
+            $managers .= "                - '" . str_replace("'", "''", $name) . "'\n";
         }
 
         return "# Generated wiring: the event store (" . $this->seam->serviceName() . ") and MongoDB (the read side).\n"
@@ -2872,12 +2512,11 @@ class SymfonyAdapter implements Adapter
                         - '../src/Shared/EventStore/DomainEvent.php'
                         - '../src/Shared/EventStore/StoredEvent.php'
                         - '../src/Shared/EventStore/BoundaryCondition.php'
-                        - '../src/Shared/Process/FeedEvent.php'
 
             YAML
             . $this->seam->connectionService()
             . "    App\\Shared\\EventStore\\EventStore:\n        arguments:\n            \$source: " . $sourceYaml . "\n\n"
-            . "    App\\Shared\\Process\\StoreEventFeed:\n        arguments:\n            \$fields: !php/const App\\Shared\\EventStore\\EventTypes::FIELDS\n\n"
+            . "    App\\Shared\\Ops\\Readiness:\n        arguments:\n            \$subscriptions:\n" . ($handlers === '' ? "                []\n" : $handlers) . "\n"
             . "    App\\Shared\\Ops\\StatusBoard:\n        arguments:\n            \$subscriptions:\n" . ($handlers === '' ? "                []\n" : $handlers) . "            \$managers:\n" . ($managers === '' ? "                []\n" : $managers) . "\n"
             . <<<'YAML'
                 App\Shared\Mongo\MongoFactory:
@@ -2917,6 +2556,7 @@ class SymfonyAdapter implements Adapter
     {
         $target = $this->seam->name();
         $store = $this->seam->runtimeDirectory() === 'Stores/Esdb' ? 'EventSourcingDB' : 'PostgreSQL';
+        $deploy = LocalStack::deployReadme($this->seam);
 
         return <<<MD
         # {$appName} (generated)
@@ -2942,6 +2582,15 @@ class SymfonyAdapter implements Adapter
         `GET /health` and `ops status` show every halt. Repair with `ops retry <id>`,
         `ops skip <id> <event>`, `ops retry-instance pm_<m>_1 <instance>` or
         `ops skip-instance pm_<m>_1 <instance>` (`docker compose exec worker ops ...`).
+        `ops skip` passes over exactly that event and no other one.
+
+        Run one worker. Several on the same stores are correct, a row, a command and a timer
+        take effect once, but each of them may make an outbound call, with the same
+        `Idempotency-Key`.
+
+        **Restore a backup** of both stores of one moment, or a read store that is older than
+        the event store, never one that is newer: the worker refuses to start (exit 78) when
+        the event store is not the one its read store has read.
 
         The event `data` envelope (`{ payload, nimbusMeta: { correlationid } }`), the
         subject scheme and the CloudEvents `type` match the nimbus codegens.
@@ -2957,12 +2606,14 @@ class SymfonyAdapter implements Adapter
 
         ## Domain console
 
-        The app serves the **domain-console contract** (esdm-extensions 0004) in dev:
+        The local stack serves the **domain-console contract** (esdm-extensions 1003):
         `GET /_dev/catalog` (model catalog), `GET /_dev/bpmn` (authoring diagram) and
         `GET /_dev/events` (newest slice of the event stream), plus permissive CORS. Point the
         stack-agnostic **esdm-vue-reader** viewer at `http://localhost:8080`. The `/_dev/*`
-        surface is a dev window: do not expose it in production.
+        surface is a window for local work: it is there only with `DEV_CONSOLE=true`, which
+        `compose.override.yaml` sets, and it answers 404 in a deployment.
 
+        {$deploy}
         ## Extending the application
 
         Everything here is derived from the ESDM model. To change behavior, change the
@@ -2972,7 +2623,7 @@ class SymfonyAdapter implements Adapter
         MD;
     }
 
-    // ---- 0004 catalog (the app's self-description for the console) -------------------
+    // ---- 1003 catalog (the app's self-description for the console) -------------------
 
     /**
      * Derive, per aggregate-state field, value hints from the FEEL guards that
@@ -3104,35 +2755,21 @@ class SymfonyAdapter implements Adapter
 
             $queries = [];
             foreach ($context->queries as $query) {
-                $params = [];
-                foreach ($query->parameters as $field) {
-                    $params[] = ['name' => $field->name, 'type' => $field->jsonType];
+                $readModel = $context->readModel($query->readModel);
+                if ($readModel !== null) {
+                    $queries[] = ['name' => $query->name, 'path' => $base . '/' . $query->name] + QuerySpec::catalogEntry($query, $readModel);
                 }
-                $entry = [
-                    'name' => $query->name,
-                    'path' => $base . '/' . $query->name,
-                    'kind' => $query->parameters->fields !== [] ? 'get' : 'list',
-                    'params' => $params,
-                    'readModel' => $query->readModel,
-                ];
-                foreach ($context->readModels as $readModel) {
-                    if ($readModel->name === $query->readModel) {
-                        $entry = array_replace($entry, QuerySpec::catalogEntry($query, $readModel));
-                    }
-                }
-                $queries[] = $entry;
             }
 
             $readModels = [];
             foreach ($context->readModels as $readModel) {
                 $columns = [];
                 foreach ($readModel->columns as $column) {
-                    // Use the snake_case document key — that is the key the finder returns.
-                    $columns[] = ['name' => Str::snake($column->name), 'type' => $column->jsonType, 'identity' => $column->isIdentity];
+                    $columns[] = ['name' => Str::camel($column->name), 'type' => $column->jsonType, 'identity' => $column->name === $readModel->key()];
                 }
                 $listPath = null;
                 foreach ($context->queries as $query) {
-                    if ($query->readModel === $readModel->name && $query->parameters->fields === []) {
+                    if ($query->readModel === $readModel->name && QuerySpec::listsAll($query, $readModel)) {
                         $listPath = $base . '/' . $query->name;
                         break;
                     }
@@ -3143,7 +2780,7 @@ class SymfonyAdapter implements Adapter
                 $stateMachine = null;
                 $projectedAggregate = null;
                 foreach ($readModel->projections as $projection) {
-                    $projectedAggregate = $this->aggregateOf($context, $projection->aggregate);
+                    $projectedAggregate = $model->aggregate($projection->boundedContext, $projection->aggregate);
                     if ($projectedAggregate !== null) {
                         break;
                     }
@@ -3179,8 +2816,10 @@ class SymfonyAdapter implements Adapter
             ];
         }
 
-        $catalog = ['domain' => $model->domain, 'contexts' => $contexts];
-        $systems = ExternalSpec::catalog($model, $this->wiring);
+        $policies = array_map(static fn (Policy $policy): string => $policy->name, $model->policies);
+        sort($policies);
+        $catalog = ['domain' => $model->domain, 'contexts' => $contexts, 'policies' => $policies];
+        $systems = ExternalSpec::catalog($model);
         if ($systems !== []) {
             $catalog['externalSystems'] = $systems;
         }
@@ -3206,82 +2845,35 @@ class SymfonyAdapter implements Adapter
         return count($names) === 1 ? '/' . $names[0] : '/';
     }
 
-    /** The `use` lines of the event-constant classes a projector needs. */
-    private function eventsClassesOf(string $ns, BoundedContext $context, array $events): array
-    {
-        $uses = [];
-        foreach ($events as $event) {
-            $ctx = Str::studly($event->boundedContext);
-            $uses[$ns . '\\' . $ctx . '\\Domain\\Event\\' . Str::studly($event->aggregate) . 'Events'] = true;
-        }
-
-        return array_keys($uses);
-    }
-
     private function eventConst(Event $event): string
     {
         return strtoupper(Str::snake($event->name));
     }
 
-    private function primaryKeyColumn(ReadModel $readModel): string
-    {
-        foreach ($readModel->columns as $column) {
-            if ($column->isIdentity) {
-                return Str::snake($column->name);
-            }
-        }
-
-        $first = $readModel->columns->fields[0] ?? null;
-
-        return $first !== null ? Str::snake($first->name) : 'id';
-    }
-
-    /** @return list<Event> */
+    /** @return list<Event> what the read model names, or every event of its context when it names none */
     private function projectedEvents(BoundedContext $context, ReadModel $readModel): array
     {
-        $events = [];
-        if ($readModel->projections !== []) {
-            foreach ($readModel->projections as $projection) {
-                $aggregate = $this->aggregateOf($context, $projection->aggregate);
-                $event = $aggregate?->event($projection->event);
-                if ($event !== null) {
-                    $events[] = $event;
-                }
-            }
-
-            return $events;
+        if ($readModel->projections === []) {
+            return array_merge([], ...array_column($context->aggregates, 'events'));
         }
 
-        foreach ($context->aggregates as $aggregate) {
-            foreach ($aggregate->events as $event) {
-                $events[] = $event;
-            }
-        }
-
-        return $events;
+        return array_values(array_filter(array_map(
+            fn (Projection $p): ?Event => $this->model?->aggregate($p->boundedContext, $p->aggregate)?->event($p->event),
+            $readModel->projections,
+        )));
     }
 
-    /** @param list<Event> $events */
-    private function anchorEvent(array $events): ?Event
+    /**
+     * The first event that creates writes a whole row, and so does every free-standing one.
+     *
+     * @param list<Event> $events
+     */
+    private function insertsRow(Event $event, array $events): bool
     {
-        foreach ($events as $event) {
-            if ($event->lifecycle === Lifecycle::Create) {
-                return $event;
-            }
-        }
+        $creates = array_values(array_filter($events, static fn (Event $e): bool => $e->lifecycle === Lifecycle::Create));
 
-        return $events[0] ?? null;
-    }
-
-    private function aggregateOf(BoundedContext $context, string $name): ?Aggregate
-    {
-        foreach ($context->aggregates as $aggregate) {
-            if ($aggregate->name === $name) {
-                return $aggregate;
-            }
-        }
-
-        return null;
+        return $event === ($creates[0] ?? $events[0])
+            || ($event->lifecycle === Lifecycle::Create && $this->model?->aggregate($event->boundedContext, $event->aggregate)?->free === true);
     }
 
     private function commandOf(Aggregate $aggregate, string $name): ?Command

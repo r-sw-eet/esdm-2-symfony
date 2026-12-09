@@ -9,6 +9,8 @@ final class Aggregate
     /**
      * @param list<Event>   $events
      * @param list<Command> $commands
+     * @param list<NamedRule> $invariants (0002)
+     * @param bool $free the unit of a context for its free-standing events and the commands bound to its boundaries (0007 section 8)
      */
     public function __construct(
         public readonly string $name,
@@ -19,6 +21,8 @@ final class Aggregate
         public array $events = [],
         public array $commands = [],
         public ?StateMachine $stateMachine = null,
+        public readonly array $invariants = [],
+        public readonly bool $free = false,
     ) {
     }
 

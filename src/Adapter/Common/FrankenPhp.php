@@ -66,68 +66,118 @@ final class FrankenPhp
         DOCKER;
     }
 
-    /** The entry point of both roles: the api probes its stores and serves, the worker runs every lane. */
+    /** The entry point of both roles: each part is a process, and the role ends with the first one that does. */
     public static function roleScript(bool $storeServer = false): string
     {
-        $script = <<<'SH'
-        #!/bin/sh
+        $server = !$storeServer ? '' : <<<'SH'
+          # one store server per container: every process of the role shares its pool and its group commit
+          export EVENTSTORE_SERVER="${EVENTSTORE_SERVER:-/tmp/eventstore.sock}"
+          begin 'the store server' php bin/console app:event-store-server
+          store=$!
+
+        SH . "\n";
+
+        return strtr(<<<'SH'
+        #!/bin/bash
         # APP_ROLE=api serves HTTP, worker runs the subscriptions, all does both (local debugging only).
-        set -e
-        cd /app
+        cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
-        # HTTP threads start at the container's CPU budget and grow to 10 under load, so up to 10
-        # requests wait on the stores at once
-        threads="${APP_CPUS:-2}"
-        # the global cap leaves room beside the worker's 10 for the server's own non-worker threads
-        export FRANKENPHP_CONFIG="num_threads ${threads}
-        max_threads 16
-        worker {
-          file /app/public/index.php
-          num ${threads}
-          max_threads 10
-        }"
+        case "${APP_ROLE:-}" in
+          api | worker | all) ;;
+          *)
+            echo "APP_ROLE must be api, worker or all, not '${APP_ROLE:-}'" >&2
+            exit 64
+            ;;
+        esac
+        APP_STARTED_AT="$(date +%s)"
+        export APP_STARTED_AT
 
-        __STORE_SERVER__
+        declare -A parts
+        store=
+        stopping=
+
+        begin() {
+          "${@:2}" &
+          parts[$!]="$1"
+        }
+
+        # the store server goes last, since the other parts still use it
+        stop() {
+          for part in "${!parts[@]}"; do
+            [ "$part" = "$store" ] || kill -TERM "$part" 2>/dev/null
+          done
+        }
+        trap 'stopping=1; stop' TERM INT
+
+        # waits until a part ends; only `$1`, if given, may end with 0 while the role goes on
+        watch() {
+          ended=
+          while [ -z "$ended" ] && [ -z "$stopping" ]; do
+            wait -n -p ended "${!parts[@]}"
+            code=$?
+          done
+          name="${parts[${ended:-0}]:-}"
+          [ -z "$ended" ] || unset "parts[$ended]"
+          if [ -n "$stopping" ]; then
+            code=0
+          elif [ "$ended" = "${1:-}" ] && [ "$code" -eq 0 ]; then
+            return
+          else
+            echo "[role] $name ended with code $code; the role ends with it" >&2
+            [ "$code" -eq 78 ] || code=1
+            stop
+          fi
+          end "$code"
+        }
+
+        # a part that still runs then is killed: the HTTP server has broken off its requests after 8 s, a worker closes its stores
+        end() {
+          [ -z "$store" ] || unset "parts[$store]"
+          if [ "$APP_ROLE" = api ]; then sleep 8.3 & else sleep 9 & fi
+          timer=$!
+          while [ ${#parts[@]} -gt 0 ]; do
+            ended=
+            wait -n -p ended $timer "${!parts[@]}"
+            if [ -n "$timer" ] && [ "$ended" = "$timer" ]; then
+              kill -KILL "${!parts[@]}" 2>/dev/null
+              timer=
+            elif [ -n "$ended" ]; then
+              unset "parts[$ended]"
+            fi
+          done
+          kill -KILL $timer $store 2>/dev/null
+          exit "$1"
+        }
+
         main() {
-          case "$1" in
-            api)
-              __SERVE__php bin/console app:boot
-              exec frankenphp run --config /etc/frankenphp/Caddyfile
-              ;;
-            worker)
-              __SERVE__exec php bin/console app:worker
-              ;;
-            all)
-              __SERVE__php bin/console app:boot
-              php bin/console app:worker &
-              exec frankenphp run --config /etc/frankenphp/Caddyfile
-              ;;
-            *)
-              echo "APP_ROLE must be api, worker or all, not '$1'" >&2
-              exit 64
-              ;;
-          esac
+        __SERVER__  if [ "$APP_ROLE" != worker ]; then
+            begin 'the boot' php bin/console app:boot
+            watch $!
+
+            # HTTP threads start at the container's CPU budget and grow to 10 under load, so up to 10
+            # requests wait on the stores at once; the global cap leaves room for the server's own threads
+            threads="${APP_CPUS:-2}"
+            export FRANKENPHP_CONFIG="num_threads ${threads}
+            max_threads 16
+            php_ini enable_post_data_reading Off
+            worker {
+              file ${PWD}/public/index.php
+              num ${threads}
+              max_threads 10
+            }"
+            # below the 10 s after which compose kills
+            export CADDY_GLOBAL_OPTIONS="admin off
+            persist_config off
+            grace_period 8s"
+            begin 'the HTTP server' frankenphp run --config /etc/frankenphp/Caddyfile
+          fi
+          [ "$APP_ROLE" = api ] || begin 'the worker' php bin/console app:worker
+          watch
         }
 
-        main "${APP_ROLE:-}"
+        main
 
-        SH;
-
-        if (!$storeServer) {
-            return str_replace(["__STORE_SERVER__\n", '__SERVE__'], '', $script);
-        }
-
-        return str_replace(['__STORE_SERVER__', '__SERVE__'], [
-            <<<'SH'
-            # one store server per container: every process of the role shares its pool and its group commit
-            export EVENTSTORE_SERVER=/tmp/eventstore.sock
-            serve_store() {
-              while :; do php bin/console app:event-store-server || true; sleep 1; done
-            }
-
-            SH,
-            "serve_store &\n      ",
-        ], $script);
+        SH, ['__SERVER__' => $server]);
     }
 
     /** The repair CLI on the PATH of both roles: `ops status`, `retry`, `skip`, `retry-instance`, `skip-instance`. */
@@ -145,6 +195,8 @@ final class FrankenPhp
         return <<<'INI'
         ; Production PHP settings for the FrankenPHP worker (the CLI consoles keep opcache off).
         expose_php = Off
+        ; a page or a vocabulary of large rows needs more than the default of 128M
+        memory_limit = 512M
         realpath_cache_size = 4096K
         realpath_cache_ttl = 600
 

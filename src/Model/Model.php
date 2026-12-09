@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Esdm\Generator\Model;
 
+use Esdm\Generator\Rules\WiringFiles;
+
 /**
  * The resolved, framework-agnostic ESDM model: a domain with its bounded
  * contexts and the aggregates/events/commands/read-models/queries inside them,
@@ -18,7 +20,8 @@ final class Model
      * @param list<Policy>         $policies event→command reactions
      * @param list<Boundary>       $boundaries dynamic consistency boundaries (0007)
      * @param list<ProcessManager> $processManagers (0006)
-     * @param array<string, mixed> $externalSystems catalog and wiring (0010)
+     * @param array{catalog: array<string, array{direction: string, category: ?string, capabilities: list<string>}>, handlers: list<array{name: string, delivery: string, handles: list<EventRef>, effects: list<array{type: string, system: string, rule: string}>, constraints: list<NamedRule>}>} $externalSystems (0010)
+     * @param Findings $findings what the factory could not resolve or does not compile, so no document is dropped without a word
      */
     public function __construct(
         public readonly string $domain,
@@ -27,21 +30,28 @@ final class Model
         public readonly array $policies = [],
         public readonly array $boundaries = [],
         public readonly array $processManagers = [],
-        public readonly array $externalSystems = [],
+        public readonly array $externalSystems = ['catalog' => [], 'handlers' => []],
+        public readonly Findings $findings = new Findings(),
+        public WiringFiles $wiring = new WiringFiles(),
     ) {
     }
 
-    /**
-     * The boundaries that check a write of this aggregate's event (0007 §3).
-     *
-     * @return list<Boundary>
-     */
-    public function boundariesFor(string $boundedContext, string $aggregate, string $event): array
+    public function event(EventRef $ref): ?Event
     {
-        return array_values(array_filter(
-            $this->boundaries,
-            static fn (Boundary $b): bool => $b->feel && $b->boundedContext === $boundedContext && $b->consults($aggregate, $event),
-        ));
+        return $this->aggregate($ref->boundedContext, $ref->aggregate)?->event($ref->event);
+    }
+
+    /** @return array{Aggregate, Command}|null */
+    public function command(CommandRef $ref): ?array
+    {
+        $aggregate = $this->aggregate($ref->boundedContext, $ref->aggregate);
+        foreach ($aggregate->commands ?? [] as $command) {
+            if ($command->name === $ref->command && $command->boundary === $ref->boundary) {
+                return [$aggregate, $command];
+            }
+        }
+
+        return null;
     }
 
     public function aggregate(string $boundedContext, string $name): ?Aggregate

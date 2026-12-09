@@ -18,7 +18,8 @@ enum Lifecycle: string
     public static function fromName(string $name, ?string $annotation): self
     {
         if ($annotation !== null) {
-            return self::from($annotation);
+            return self::tryFrom($annotation)
+                ?? throw new \InvalidArgumentException(sprintf('%s: "%s" is not a valid lifecycle (create, mutate or delete)', $name, $annotation));
         }
 
         $verb = preg_split('/[-_]/', $name)[0] ?? '';

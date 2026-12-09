@@ -11,9 +11,9 @@ namespace Esdm\Generator\Model;
 final class Boundary
 {
     /**
-     * @param list<array{name: string, source: string, field: ?string, value: mixed}> $keys
-     * @param list<array{aggregate: string, event: string, criteria: string}> $consults
-     * @param list<array{name: string, rule: string}> $invariants
+     * @param list<array{name: string, source: string, field: ?string, value: ?string, generator: ?string}> $keys
+     * @param list<array{ref: EventRef, criteria: string}> $consults
+     * @param list<NamedRule> $invariants
      */
     public function __construct(
         public readonly string $name,
@@ -31,10 +31,10 @@ final class Boundary
         return array_map(static fn (array $k): string => $k['name'], $this->keys);
     }
 
-    public function consults(string $aggregate, string $event): bool
+    public function consults(Event $event): bool
     {
         foreach ($this->consults as $consult) {
-            if ($consult['aggregate'] === $aggregate && $consult['event'] === $event) {
+            if ($consult['ref']->names($event)) {
                 return true;
             }
         }

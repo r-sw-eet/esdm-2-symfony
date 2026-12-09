@@ -86,7 +86,7 @@ final class StoreServer
     {
         try {
             [$op, $args] = json_decode($frame, true, 512, JSON_THROW_ON_ERROR);
-            if ($op === 'append' && ($args[4] ?? []) === []) {
+            if ($op === 'append') {
                 EventStore::raise($this->queue->append($this->store->item(...$args)));
 
                 return ['ok' => null];

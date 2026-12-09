@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace App\Shared\Ops;
 
-use App\Shared\Subscription\SubscriptionState;
-use App\Shared\Process\MongoProcessStore;
-use App\Shared\Process\ProcessRunner;
+use App\Shared\Process\Instances;
+use App\Shared\Subscription\Failure;
 use App\Shared\Subscription\MongoSubscriptions;
+use App\Shared\Subscription\Registry;
 use MongoDB\Database;
 
 /**
@@ -41,33 +41,18 @@ final class StatusBoard
     /** @return list<array<string, mixed>> every subscription's stored status, sorted by id */
     public function statuses(): array
     {
-        $listed = [];
-        foreach ($this->cursors()->all() as $status) {
-            if (in_array($status['id'], $this->subscriptions, true)) {
-                $listed[$status['id']] = $status;
-            }
-        }
-        foreach ($this->subscriptions as $id) {
-            // the worker has not reached it yet: running, as a new subscription starts
-            $listed[$id] ??= ['id' => $id, 'state' => SubscriptionState::Running->value, 'event' => null, 'error' => null, 'attempts' => 0, 'since' => null, 'transientSince' => null];
-        }
-        ksort($listed);
-
-        return array_values($listed);
+        return Registry::statuses($this->cursors(), $this->subscriptions);
     }
 
     /**
      * @param int|null $cap per manager, the first by instance id; null lists every one (`ops status`)
      * @return list<array<string, mixed>>
      */
-    public function haltedProcesses(?int $cap = MongoProcessStore::HALTED_LIST_CAP): array
+    public function haltedProcesses(?int $cap = Instances::HALTED_LIST_CAP): array
     {
         $out = [];
-        $store = new MongoProcessStore($this->database);
         foreach ($this->managers as $manager) {
-            foreach ($store->haltedInstances($manager, $cap) as $instance) {
-                $out[] = ProcessRunner::haltedEntry($manager, $instance);
-            }
+            array_push($out, ...(new Instances($this->database, $manager))->haltedInstances($cap));
         }
 
         return $out;
@@ -94,12 +79,11 @@ final class StatusBoard
                 return null;
             }
         };
+        $worker = $read(WorkerBeat::silent(...));
         $subscriptions = $read(fn (Database $database): array => $this->on($database)->statuses());
         $processes = [];
         foreach ($this->managers as $manager) {
-            $halted = $read(static function (Database $database) use ($manager): array {
-                return array_map(static fn (array $instance): array => ProcessRunner::haltedEntry($manager, $instance), (new MongoProcessStore($database))->haltedInstances($manager));
-            });
+            $halted = $read(static fn (Database $database): array => (new Instances($database, $manager))->haltedInstances());
             if ($halted === null) {
                 $processes = null;
                 break;
@@ -107,34 +91,19 @@ final class StatusBoard
             $processes = [...$processes, ...$halted];
         }
 
-        return Health::report($stores, $subscriptions, $processes);
+        return Health::report($stores, $subscriptions, $processes, $worker);
     }
 
-    /**
-     * @param array<string, string> $stores
-     * @return array<string, mixed>
-     */
-    public function report(array $stores): array
+    public function has(string $subscription): bool
     {
-        try {
-            $subscriptions = $this->statuses();
-        } catch (\Throwable) {
-            $subscriptions = null;
-        }
-        try {
-            $processes = $this->haltedProcesses();
-        } catch (\Throwable) {
-            $processes = null;
-        }
-
-        return Health::report($stores, $subscriptions, $processes);
+        return in_array($subscription, $this->subscriptions, true);
     }
 
     /** The manager a `pm_<manager>_1` id names, or null. */
     public function manager(string $id): ?string
     {
         foreach ($this->managers as $manager) {
-            if (ProcessRunner::subscriptionIdOf($manager) === $id) {
+            if (Failure::subscriptionId('pm', $manager) === $id) {
                 return $manager;
             }
         }

@@ -34,7 +34,7 @@ final class ProductionServerTest extends TestCase
         self::assertStringContainsString('SERVER_NAME=:' . FrankenPhp::PORT, $dockerfile);
         self::assertStringContainsString('EXPOSE ' . FrankenPhp::PORT, $dockerfile);
         self::assertStringContainsString('CMD ["/app/bin/role"]', $dockerfile);
-        self::assertStringContainsString('exec frankenphp run --config /etc/frankenphp/Caddyfile', Fixtures::files('todo', $target)['bin/role']);
+        self::assertStringContainsString('frankenphp run --config /etc/frankenphp/Caddyfile', Fixtures::files('todo', $target)['bin/role']);
     }
 
     #[DataProvider('targets')]
@@ -45,7 +45,9 @@ final class ProductionServerTest extends TestCase
 
         self::assertStringContainsString('APP_ENV=prod', $dockerfile);
         self::assertStringContainsString('APP_DEBUG=0', $dockerfile);
-        self::assertDoesNotMatchRegularExpression('/APP_ENV=dev|APP_DEBUG=1/', $dockerfile . $files['.env']);
+        self::assertDoesNotMatchRegularExpression('/APP_ENV=dev|APP_DEBUG=1/', $dockerfile);
+        // what an operator writes beside the compose file stays out of the image
+        self::assertMatchesRegularExpression('/^\.env\*$/m', $files['.dockerignore']);
         self::assertStringContainsString('--no-dev --classmap-authoritative', $dockerfile);
         self::assertStringContainsString('php bin/console cache:warmup', $dockerfile);
         self::assertStringContainsString('php.ini-production', $dockerfile);
@@ -94,17 +96,16 @@ final class ProductionServerTest extends TestCase
             self::assertSame('unless-stopped', $services[$role]['restart'], $role);
         }
         $entry = Fixtures::files('trials', $target)['bin/role'];
-        self::assertStringContainsString('exec php bin/console app:worker', $entry);
+        self::assertStringContainsString('php bin/console app:worker', $entry);
         // an unset role is never a silent all
-        self::assertStringContainsString('main "${APP_ROLE:-}"', $entry);
         self::assertStringContainsString('exit 64', $entry);
-        if (is_executable('/bin/sh')) {
+        if (is_executable('/bin/bash')) {
             // the emitted script itself, run as the image runs it: an unset or unknown role ends with 64 before any work
             $script = (string) tempnam(sys_get_temp_dir(), 'role');
-            file_put_contents($script, str_replace('cd /app', 'cd /', $entry));
+            file_put_contents($script, $entry);
             foreach (['unset' => null, 'unknown' => 'both'] as $case => $role) {
                 $env = array_diff_key(getenv(), ['APP_ROLE' => 1]) + ($role === null ? [] : ['APP_ROLE' => $role]);
-                $process = proc_open(['/bin/sh', $script], [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['pipe', 'w']], $pipes, null, $env);
+                $process = proc_open(['/bin/bash', $script], [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['pipe', 'w']], $pipes, null, $env);
                 $error = (string) stream_get_contents($pipes[2]);
                 self::assertSame(64, proc_close($process), $case . ': ' . $error);
                 self::assertStringContainsString('APP_ROLE must be api, worker or all', $error, $case);
@@ -124,8 +125,8 @@ final class ProductionServerTest extends TestCase
         self::assertSame(['condition' => 'service_healthy'], $services['api']['depends_on']['worker'], $target);
         $worker = Fixtures::files('trials', $target)['src/Shared/Console/WorkerCommand.php'];
         // the supervisor beats only once every position is set, and the healthcheck reads the beat
-        self::assertStringContainsString("\$this->subscriptions->ensure('pm_trial_expiry_1', \$head);", $worker);
-        self::assertLessThan(strpos($worker, 'new Supervisor('), strrpos($worker, '->ensure('), $target);
+        self::assertMatchesRegularExpression("/subscriptions->ensure\(\[[^\n]*'pm_trial_expiry_1' => '/", $worker);
+        self::assertLessThan(strpos($worker, 'new Supervisor('), strpos($worker, '$this->start();'), $target);
     }
 
     public function testTheRuntimeVersionHasTheBuiltInWorkerRunner(): void

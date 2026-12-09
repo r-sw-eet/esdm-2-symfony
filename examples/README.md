@@ -2,11 +2,11 @@
 
 Self-contained example apps for this generator — one directory per model. Each
 `examples/<app>/` holds the **source**: `model/*.esdm.yaml` (+ `*.statemachine.yaml`
-and FEEL guards), an optional `authoring/*.bpmn`, and an `esdmgen.yaml` targeting
-`symfony-patchlevel-postgres`. The models are codegen-neutral — keep them in sync with
+and FEEL guards), an optional `authoring/*.bpmn`, and an `esdmgen.yaml` whose default target
+is the one for PostgreSQL. The models are codegen-neutral — keep them in sync with
 the equivalent apps in any other ESDM codegen.
 
-Generate an app's runnable Symfony + patchlevel/event-sourcing + PostgreSQL output into
+Generate an app's runnable Symfony output for PostgreSQL into
 its own **gitignored** `generated/symfony/` subdir:
 
 ```sh
@@ -17,12 +17,8 @@ docker compose run --rm codegen generate examples/todo
 php bin/esdmgen generate examples/todo
 ```
 
-Apps authored as BPMN (proposal 0003) map to ESDM first, then generate:
-
-```sh
-docker compose run --rm codegen bpmn:map  examples/orders   # authoring/*.bpmn → model/*.yaml
-docker compose run --rm codegen generate  examples/orders   # ESDM → runnable app
-```
+Apps authored as BPMN (`authoring/`) are mapped to `model/` with
+[bpmn-2-esdm](https://github.com/r-sw-eet/bpmn-2-esdm) before they are generated here.
 
 Or generate every app at once with the batch driver:
 

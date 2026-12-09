@@ -6,67 +6,49 @@ namespace Esdm\Generator\Adapter\Common;
 
 use Esdm\Generator\Adapter\GeneratedProject;
 use Esdm\Generator\Model\Aggregate;
+use Esdm\Generator\Model\Boundary;
 use Esdm\Generator\Model\Command;
 use Esdm\Generator\Model\Model;
+use Esdm\Generator\Rules\Boundaries as Rules;
 use Esdm\Generator\Support\Str;
 
 /** Emission helpers for proposal 0007. */
 final class Boundaries
 {
-    /** Adds every FEEL boundary class and the 409 it raises; false when the model has none. */
-    public static function emit(GeneratedProject $project, string $ns, Model $model): bool
+    /** Adds every compiled boundary and the planner that reads them. */
+    public static function emit(GeneratedProject $project, string $ns, Model $model): void
     {
-        $any = false;
-        foreach ($model->boundaries as $boundary) {
-            if (!$boundary->feel) {
-                continue;
-            }
-            $ctx = Str::studly($boundary->boundedContext);
+        $plans = Rules::plans($model);
+        foreach ($plans as $plan) {
+            $ctx = Str::studly($plan['boundary']->boundedContext);
             $project->add(
-                'src/' . $ctx . '/Boundary/' . Str::studly($boundary->name) . 'Boundary.php',
-                BoundarySpec::classSource($ns . '\\' . $ctx . '\\Boundary', $boundary, $model),
+                'src/' . $ctx . '/Boundary/' . Str::studly($plan['boundary']->name) . 'Boundary.php',
+                BoundarySpec::classSource($ns . '\\' . $ctx . '\\Boundary', $plan),
             );
-            $any = true;
         }
-        if ($any) {
-            $project->add('src/Shared/InvariantViolation.php', self::invariantViolation($ns));
+        if ($plans !== []) {
             Runtime::add($project, $ns, 'Shared/Boundary');
         }
-
-        return $any;
     }
 
-    /** @return list<string> every FEEL boundary class, fully qualified */
+    public static function className(string $ns, Boundary $boundary): string
+    {
+        return $ns . '\\' . Str::studly($boundary->boundedContext) . '\\Boundary\\' . Str::studly($boundary->name) . 'Boundary';
+    }
+
+    /** @return list<string> every compiled boundary, fully qualified */
     public static function all(string $ns, Model $model): array
     {
-        $out = [];
-        foreach ($model->boundaries as $boundary) {
-            if ($boundary->feel) {
-                $out[] = $ns . '\\' . Str::studly($boundary->boundedContext) . '\\Boundary\\' . Str::studly($boundary->name) . 'Boundary';
-            }
-        }
-
-        return $out;
+        return array_map(static fn (array $plan): string => self::className($ns, $plan['boundary']), Rules::plans($model));
     }
 
-    /**
-     * The boundary classes that check a write of this command's events (0007 §3).
-     *
-     * @return list<string> fully qualified class names
-     */
-    public static function forCommand(string $ns, Model $model, Aggregate $aggregate, Command $command): array
+    /** @return list<Boundary> the compiled boundaries that judge every write of the command (0007 sections 3 and 8) */
+    public static function forCommand(Model $model, Aggregate $aggregate, Command $command): array
     {
-        $out = [];
-        foreach ($command->publishes as $event) {
-            foreach ($model->boundariesFor($aggregate->boundedContext, $aggregate->name, $event) as $boundary) {
-                $out[] = $ns . '\\' . Str::studly($boundary->boundedContext) . '\\Boundary\\' . Str::studly($boundary->name) . 'Boundary';
-            }
-        }
-
-        return array_values(array_unique($out));
+        return array_values(array_filter(array_column(Rules::plans($model), 'boundary'), static fn (Boundary $b): bool => Rules::judges($b, $aggregate, $command)));
     }
 
-    private static function invariantViolation(string $ns): string
+    public static function invariantViolation(string $ns): string
     {
         return <<<PHP
         <?php
@@ -75,17 +57,18 @@ final class Boundaries
 
         namespace {$ns}\\Shared;
 
-        /** A write would break an invariant of a consistency boundary, or lost three races on it (0007 §6). */
+        /** A write would break an invariant of an aggregate or of a boundary, or lost its races on a boundary (0007 section 6). */
         final class InvariantViolation extends DomainViolation
         {
             public function __construct(
                 public readonly string \$command,
-                public readonly string \$boundary,
+                public readonly ?string \$boundary,
                 public readonly ?string \$invariant,
+                int \$attempts = 0,
             ) {
                 parent::__construct(\$invariant !== null
-                    ? sprintf('%s breaks %s of %s', \$command, \$invariant, \$boundary)
-                    : sprintf('%s lost 3 concurrent writes on %s', \$command, \$boundary));
+                    ? sprintf('%s breaks %s', \$command, \$invariant) . (\$boundary === null ? '' : ' of ' . \$boundary)
+                    : sprintf('%s lost %d concurrent writes on %s', \$command, \$attempts, \$boundary));
             }
 
             public function errorCode(): string
@@ -96,7 +79,7 @@ final class Boundaries
             /** @return array<string, string> */
             public function details(): array
             {
-                \$details = ['errorCode' => \$this->errorCode(), 'command' => \$this->command, 'boundary' => \$this->boundary];
+                \$details = ['errorCode' => \$this->errorCode(), 'command' => \$this->command] + (\$this->boundary === null ? [] : ['boundary' => \$this->boundary]);
                 if (\$this->invariant !== null) {
                     \$details['invariant'] = \$this->invariant;
                 }

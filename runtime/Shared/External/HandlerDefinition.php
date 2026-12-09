@@ -12,8 +12,6 @@ interface HandlerDefinition
     /** @return list<string> the store types of the events it handles */
     public function types(): array;
 
-    public function deliversAtMostOnce(): bool;
-
     /** @param array<string, mixed> $event the event's data */
     public function handle(array $event): void;
 }

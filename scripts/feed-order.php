@@ -10,8 +10,9 @@ declare(strict_types=1);
  */
 
 require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/ConformanceParts.php';
 
-use Symfony\Component\Yaml\Yaml;
+use Esdm\Generator\Conformance\ConformanceParts;
 
 const PORT = 18126;
 const PROJECT = 'esdm-2-symfony-feed-order';
@@ -87,16 +88,15 @@ function concurrently(int $writers, callable $work): void
     }
 }
 
-/** The reader: polls `id > cursor` like DbalEventFeed and the subscription engine, inside the api container. */
+/** The reader: polls `id > cursor` like a feed does, inside the api container. */
 const READER = <<<'PHP'
 <?php
-$pdo = new PDO('pgsql:host=eventstore;dbname=app', 'app', 'app');
-$cursor = (int) $pdo->query('SELECT COALESCE(MAX(id), 0) FROM eventstore')->fetchColumn();
+$store = new pq\Connection('host=eventstore dbname=app user=app password=app');
+$cursor = (int) $store->exec('SELECT COALESCE(MAX(id), 0) FROM eventstore')->fetchRow(pq\Result::FETCH_ARRAY)[0];
 $seen = [];
 $stop = (string) getenv('STOP_FILE');
 while (!file_exists($stop)) {
-    $rows = $pdo->query('SELECT id FROM eventstore WHERE id > ' . $cursor . ' ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
-    foreach ($rows as $id) {
+    foreach ($store->exec('SELECT id FROM eventstore WHERE id > ' . $cursor . ' ORDER BY id')->fetchAll(pq\Result::FETCH_ARRAY) as [$id]) {
         $seen[] = (int) $id;
         $cursor = (int) $id;
     }
@@ -131,7 +131,7 @@ function storedAfter(string $compose, int $after): array
 {
     $out = sh("$compose exec -T eventstore psql -U app -d app -At -c 'SELECT id FROM eventstore WHERE id > $after ORDER BY id'");
 
-    return array_map('intval', array_values(array_filter(explode("\n", trim($out)), 'strlen')));
+    return array_map('intval', array_values(array_filter(explode("\n", trim($out)), static fn (string $line): bool => $line !== '')));
 }
 
 function psql(string $compose, string $sql): void
@@ -165,7 +165,7 @@ if (!in_array('--skip-gen', $argv, true)) {
     sh('ESDM_BIN=' . escapeshellarg("$repo/tools/esdm") . ' php ' . escapeshellarg("$repo/bin/esdmgen") . ' generate '
         . escapeshellarg($app) . ' --target symfony-postgres --model ' . escapeshellarg("$repo/examples/todo/model")
         . ' --out ' . escapeshellarg("$app/generated"));
-    $spec = Yaml::parseFile("$stack/compose.yaml");
+    $spec = ConformanceParts::merged($stack, PROJECT);
     foreach ($spec['services'] as $name => &$service) {
         if ($name === 'api') {
             $service['ports'] = ['127.0.0.1:' . PORT . ':8000'];
@@ -174,7 +174,7 @@ if (!in_array('--skip-gen', $argv, true)) {
         }
     }
     unset($service);
-    file_put_contents("$stack/compose.yaml", Yaml::dump($spec, 6, 2));
+    file_put_contents("$stack/compose.yaml", json_encode($spec, JSON_THROW_ON_ERROR));
 }
 
 $ok = false;
@@ -183,13 +183,13 @@ try {
     sh("$compose down -v --remove-orphans");
     sh("$compose up -d --build --quiet-pull");
     $deadline = time() + 600;
-    while (time() < $deadline && !str_contains(get('/_dev/catalog'), '"domain"')) {
+    while (time() < $deadline && !str_contains(get('/health/ready'), '"ready"')) {
         sleep(1);
     }
     // the worker creates the schema and the hash chain; wait until both exist
     while (time() < $deadline) {
         try {
-            if (str_contains(sh("$compose exec -T eventstore psql -U app -d app -At -c \"SELECT tgname FROM pg_trigger WHERE tgname = 'eventstore_hash_chain'\""), 'eventstore_hash_chain')) {
+            if (str_contains(sh("$compose exec -T eventstore psql -U app -d app -At -c \"SELECT tgname FROM pg_trigger WHERE tgname = 'eventstore_hash_chain_v1'\""), 'eventstore_hash_chain_v1')) {
                 break;
             }
         } catch (RuntimeException) {

@@ -12,40 +12,43 @@ namespace Esdm\Generator\Model;
  */
 final class Schema implements \IteratorAggregate
 {
-    /** @param list<Field> $fields */
-    public function __construct(public readonly array $fields)
+    /**
+     * @param list<Field> $fields
+     * @param array<string, mixed> $raw the JSON Schema as written
+     */
+    public function __construct(public readonly array $fields, public readonly array $raw = [])
     {
     }
 
     /** @param array<string, mixed> $raw a JSON-schema object node */
     public static function fromArray(array $raw): self
     {
-        $properties = $raw['properties'] ?? [];
-        $required = $raw['required'] ?? [];
+        $properties = (array) ($raw['properties'] ?? []);
+        $required = (array) ($raw['required'] ?? []);
         $fields = [];
 
         foreach ($properties as $name => $definition) {
-            $fields[] = self::buildField((string) $name, $definition, in_array($name, $required, true));
+            $fields[] = self::buildField((string) $name, $definition, in_array((string) $name, $required, true));
         }
 
-        return new self($fields);
+        return new self($fields, $raw);
     }
 
     /** Keeps an object's own properties and an array's element, which FEEL needs to bind against. */
     private static function buildField(string $name, mixed $definition, bool $required): Field
     {
         $definition = is_array($definition) ? $definition : [];
-        $type = (string) ($definition['type'] ?? 'mixed');
+        $type = is_string($definition['type'] ?? null) ? $definition['type'] : 'mixed';
         $nested = [];
         $element = null;
 
         if ($type === 'object') {
-            $innerRequired = $definition['required'] ?? [];
-            foreach ($definition['properties'] ?? [] as $innerName => $innerDefinition) {
+            $innerRequired = (array) ($definition['required'] ?? []);
+            foreach ((array) ($definition['properties'] ?? []) as $innerName => $innerDefinition) {
                 $nested[] = self::buildField(
                     (string) $innerName,
                     $innerDefinition,
-                    in_array($innerName, $innerRequired, true),
+                    in_array((string) $innerName, $innerRequired, true),
                 );
             }
         }
@@ -62,6 +65,7 @@ final class Schema implements \IteratorAggregate
             isIdentity: false,
             nested: $nested,
             element: $element,
+            schema: $definition,
         );
     }
 

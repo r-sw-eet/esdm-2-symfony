@@ -22,9 +22,4 @@ final class ExecutorSql implements Sql
 
         return $rows;
     }
-
-    public function transaction(\Closure $work): mixed
-    {
-        throw new \LogicException('a transaction does not nest');
-    }
 }

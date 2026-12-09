@@ -19,13 +19,17 @@ final class Parser
 
     private int $i = 0;
 
+    /** A context literal is a value only in the rules that take one. */
+    private bool $contexts = false;
+
     /** @var list<array{type: string, value: string}> */
     private array $tokens = [];
 
     /** @return array<string, mixed> */
-    public static function parse(string $source): array
+    public static function parse(string $source, bool $contexts = false): array
     {
         $parser = new self();
+        $parser->contexts = $contexts;
         $parser->tokens = Lexer::tokenize($source);
         $ast = $parser->parseOr();
         $parser->expectType('eof');
@@ -53,7 +57,7 @@ final class Parser
     {
         $token = $this->peek();
 
-        return $token['type'] === 'name' && strtolower($token['value']) === $keyword;
+        return $token['type'] === 'name' && $token['value'] === $keyword;
     }
 
     private function eat(string $value): void
@@ -79,6 +83,7 @@ final class Parser
             $every = $this->isKeyword('every');
             $this->advance();
             $variable = $this->peek()['value'];
+            $this->expectType('name');
             $this->advance();
             if (!$this->isKeyword('in')) {
                 throw new FeelException('Expected "in" in a quantified expression');
@@ -220,6 +225,7 @@ final class Parser
             }
             $this->advance();
             $property = $this->peek()['value'];
+            $this->expectType('name');
             $this->advance();
             $node = ['t' => 'path', 'target' => $node, 'property' => $property];
         }
@@ -263,24 +269,24 @@ final class Parser
     }
 
     /** Returns the function name if this token (plus maybe the next) starts a supported call. */
-    private function twoWordFunction(string $lower): ?string
+    private function functionName(string $name): ?string
     {
         if (
-            ($lower === 'starts' || $lower === 'ends')
-            && strtolower($this->tokens[$this->i + 1]['value'] ?? '') === 'with'
+            ($name === 'starts' || $name === 'ends')
+            && ($this->tokens[$this->i + 1]['value'] ?? '') === 'with'
             && ($this->tokens[$this->i + 2]['value'] ?? '') === '('
         ) {
-            return $lower . ' with';
+            return $name . ' with';
         }
         if (
-            $lower === 'list'
-            && strtolower($this->tokens[$this->i + 1]['value'] ?? '') === 'contains'
+            $name === 'list'
+            && ($this->tokens[$this->i + 1]['value'] ?? '') === 'contains'
             && ($this->tokens[$this->i + 2]['value'] ?? '') === '('
         ) {
             return 'list contains';
         }
-        if (in_array($lower, self::FUNCTIONS, true) && ($this->tokens[$this->i + 1]['value'] ?? '') === '(') {
-            return $lower;
+        if (in_array($name, self::FUNCTIONS, true) && ($this->tokens[$this->i + 1]['value'] ?? '') === '(') {
+            return $name;
         }
 
         return null;
@@ -369,7 +375,7 @@ final class Parser
             return ['t' => 'neg', 'e' => $this->parsePrimary()];
         }
 
-        if ($this->at('{')) {
+        if ($this->contexts && $this->at('{')) {
             return $this->parseContext();
         }
 
@@ -404,23 +410,22 @@ final class Parser
 
         if ($token['type'] === 'name') {
             $name = $token['value'];
-            $lower = strtolower($name);
 
-            if ($lower === 'true' || $lower === 'false') {
+            if ($name === 'true' || $name === 'false') {
                 $this->advance();
 
-                return ['t' => 'bool', 'v' => $lower === 'true'];
+                return ['t' => 'bool', 'v' => $name === 'true'];
             }
 
             // Without this, `null` lexes as a name and binds as an unknown field.
-            if ($lower === 'null') {
+            if ($name === 'null') {
                 $this->advance();
 
                 return ['t' => 'null'];
             }
 
             // FEEL spells some function names with a space, so the name is up to two tokens.
-            $function = $this->twoWordFunction($lower);
+            $function = $this->functionName($name);
             if ($function !== null) {
                 $this->advance();
                 if (str_contains($function, ' ')) {
@@ -430,12 +435,12 @@ final class Parser
                 return ['t' => 'call', 'fn' => $function, 'args' => $this->arguments()];
             }
 
-            if ($lower === 'today' || $lower === 'now') {
+            if ($name === 'today' || $name === 'now') {
                 $this->advance();
                 $this->eat('(');
                 $this->eat(')');
 
-                return ['t' => 'call', 'fn' => $lower, 'args' => []];
+                return ['t' => 'call', 'fn' => $name, 'args' => []];
             }
 
             $this->advance();

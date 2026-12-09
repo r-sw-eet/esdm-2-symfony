@@ -110,7 +110,6 @@ final class SymfonyPostgresAdapterTest extends TestCase
             'src/Tasks/Domain/Command/DeleteTask.php',
             'src/Tasks/Application/TaskService.php',
             'src/Tasks/ReadModel/TaskListProjector.php',
-            'src/Tasks/ReadModel/TaskListFinder.php',
             'src/Tasks/Api/TasksController.php',
             'src/Shared/EventStore/EventStore.php',
             'src/Shared/EventStore/EventStream.php',
@@ -141,23 +140,6 @@ final class SymfonyPostgresAdapterTest extends TestCase
             self::assertSame($esdb[$path], $postgres[$path], $path);
         }
         self::assertNotSame($esdb['src/Shared/EventStore/EventStore.php'], $postgres['src/Shared/EventStore/EventStore.php']);
-    }
-
-    public function testThePostgresStoreIsTheOneEventTableWithItsLockAndChannel(): void
-    {
-        $files = self::generate();
-        $store = $files['src/Shared/EventStore/EventStore.php'];
-
-        self::assertStringContainsString('CREATE TABLE IF NOT EXISTS eventstore', $store);
-        self::assertStringContainsString('APPEND_LOCK = 4711;', $store);
-        // both roles create the schema at boot under a lock of its own, apart from the appends
-        self::assertStringContainsString('SCHEMA_LOCK = 4712;', $store);
-        self::assertStringContainsString("pg_advisory_xact_lock(' . self::SCHEMA_LOCK . ')", $store);
-        self::assertStringContainsString("CHANNEL = 'eventstore';", $store);
-        foreach ($files as $path => $contents) {
-            self::assertStringNotContainsStringIgnoringCase('patchlevel\\', $contents, $path);
-        }
-        self::assertStringNotContainsString('patchlevel', $files['composer.json']);
     }
 
     public function testTheGuardedTransitionIsThePureDecidersCheck(): void

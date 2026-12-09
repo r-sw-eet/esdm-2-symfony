@@ -19,6 +19,8 @@
     },
     "autoload": {
         "psr-4": {
+            "App\\Shared\\Feel\\": "runtime/Shared/Feel/",
+            "App\\Shared\\Values\\": "runtime/Shared/Values/",
             "Esdm\\Generator\\": "src/"
         }
     },
@@ -38,13 +40,13 @@
         }
     },
     "scripts": {
-        "test": ["phpunit", "@test:emitted"],
+        "test": ["scripts/test.sh", "@test:emitted"],
         "test:emitted": "scripts/emitted-tests.sh",
         "examples": "scripts/examples.sh",
         "smoke": "scripts/examples.sh --check"
     },
     "scripts-descriptions": {
-        "test": "Generator unit tests, then run the GWT tests the generator EMITS (needs mbstring — run in the php container).",
+        "test": "Every test of the core tier on real stores (needs Docker), then the GWT tests the generator emits.",
         "test:emitted": "Generate each example's EventSourcingDB target and execute its emitted PHPUnit decider tests."
     }
 }

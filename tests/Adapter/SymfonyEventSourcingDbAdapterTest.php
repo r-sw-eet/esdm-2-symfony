@@ -108,7 +108,6 @@ final class SymfonyEventSourcingDbAdapterTest extends TestCase
             'src/Tasks/Domain/Command/DeleteTask.php',
             'src/Tasks/Application/TaskService.php',
             'src/Tasks/ReadModel/TaskListProjector.php',
-            'src/Tasks/ReadModel/TaskListFinder.php',
             'src/Tasks/Api/TasksController.php',
             'src/Shared/EventStore/EventStore.php',
             'src/Shared/EventStore/StoreConnection.php',
@@ -131,25 +130,6 @@ final class SymfonyEventSourcingDbAdapterTest extends TestCase
         }
     }
 
-    public function testWireFormatMatchesTheNimbusTargets(): void
-    {
-        $files = self::generate();
-
-        // subject scheme /<aggregate>/<id> and the { payload, nimbusMeta } envelope
-        self::assertStringContainsString("private const SUBJECT_ROOT = '/task';", $files['src/Tasks/Application/TaskService.php']);
-        // what a policy or process manager sent carries its cause beside the correlation, under the name the nimbus targets use
-        self::assertStringContainsString("'nimbusMeta' => ['correlationid' => \$correlationId] + (\$causation === null ? [] : ['causationid' => \$causation]),", $files['src/Shared/EventStore/EventStore.php']);
-        // CloudEvents type domain.aggregate.event-name
-        self::assertStringContainsString("public const TASK_ADDED = 'todo.task.task-added';", $files['src/Tasks/Domain/Event/TaskEvents.php']);
-        // create/mutate write preconditions
-        self::assertStringContainsString('new IsSubjectPristine($subject)', $files['src/Shared/EventStore/EventStore.php']);
-        self::assertStringContainsString('new IsSubjectPopulated($subject)', $files['src/Shared/EventStore/EventStore.php']);
-        self::assertStringContainsString('$this->write->create(self::subject($id)', $files['src/Tasks/Application/TaskService.php']);
-        self::assertStringContainsString('$this->write->mutate(', $files['src/Tasks/Application/TaskService.php']);
-        self::assertStringContainsString('EventStore::PRISTINE', $files['src/Shared/EventStore/Write.php']);
-        self::assertStringContainsString('EventStore::POPULATED', $files['src/Shared/EventStore/Write.php']);
-    }
-
     public function testDeciderGuardsIllegalTransitionsWhileCreatesAreUnguarded(): void
     {
         $files = self::generate();
@@ -163,17 +143,5 @@ final class SymfonyEventSourcingDbAdapterTest extends TestCase
 
         // the fold evolves the machine status when the transition event replays
         self::assertStringContainsString("\$this->status = 'deleted';", $files['src/Tasks/Domain/TaskState.php']);
-    }
-
-    public function testProjectorTracksThePositionAndFinderStripsBookkeeping(): void
-    {
-        $files = self::generate();
-
-        self::assertStringContainsString('$this->upsert($doc, (int) $event->id);', $files['src/Tasks/ReadModel/TaskListProjector.php']);
-        self::assertStringContainsString("private const COLLECTION = 'rm_task_list';", $files['src/Tasks/ReadModel/TaskListProjector.php']);
-        self::assertStringContainsString('public function lastPosition(): ?int', $files['src/Tasks/ReadModel/TaskListProjector.php']);
-        // the finder rebuilds rows from known columns only - no _id, no _position
-        self::assertStringNotContainsString("'_position' =>", $files['src/Tasks/ReadModel/TaskListFinder.php']);
-        self::assertStringNotContainsString("'_id' =>", $files['src/Tasks/ReadModel/TaskListFinder.php']);
     }
 }

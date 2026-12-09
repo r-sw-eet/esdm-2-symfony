@@ -7,7 +7,7 @@ namespace Esdm\Generator\Model;
 final class Query
 {
     /**
-     * @param list<array{name: string, rule: string}> $constraints
+     * @param list<NamedRule> $constraints
      * @param array<string, string> $annotations
      * @param array<string, mixed> $rawParameters the parameters' JSON Schema as written
      */
@@ -22,13 +22,8 @@ final class Query
         public readonly bool $listResult = true,
         public readonly array $rawParameters = [],
         public readonly ?string $paradigm = null,
+        public readonly bool $rowHasItems = false,
     ) {
-    }
-
-    /** Proposal 0008 opts in per query: its constraints are FEEL; without it they are prose and not applied. */
-    public function usesQueryParameters(): bool
-    {
-        return ($this->annotations['esdm-extensions.io/lang'] ?? '') === 'feel';
     }
 
     public function annotation(string $key): ?string

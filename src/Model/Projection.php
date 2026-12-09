@@ -8,6 +8,7 @@ namespace Esdm\Generator\Model;
 final class Projection
 {
     public function __construct(
+        public readonly string $boundedContext,
         public readonly string $aggregate,
         public readonly string $event,
         public readonly ?string $rule,

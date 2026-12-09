@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Shared\Ops;
 
 use App\Shared\EventStore\EventStore;
+use App\Shared\Http\ErrorAnswer;
 use MongoDB\Client;
 use MongoDB\Database;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
@@ -25,6 +26,15 @@ final class HealthController extends AbstractController
     ) {
     }
 
+    public const READY = '/health/ready';
+
+    /** Until the worker has prepared the read store, Readiness answers in its place. */
+    #[Route(self::READY, name: 'health_ready', methods: ['GET'])]
+    public function ready(): JsonResponse
+    {
+        return new JsonResponse(['ready' => true]);
+    }
+
     #[Route('/health', name: 'health', methods: ['GET'])]
     public function health(): JsonResponse
     {
@@ -36,7 +46,7 @@ final class HealthController extends AbstractController
         $stores = ['eventStore' => $eventStore() ? 'OK' : 'ERROR', 'readStore' => $reachable ? 'OK' : 'ERROR'];
 
         // without the read store the lists cannot be read: ERROR, without waiting on it again
-        return new JsonResponse($reachable ? $this->board->reportWithin($stores, self::handles($this->readStoreUrl, $this->readStoreName, $began)) : Health::report($stores, null, null));
+        return new JsonResponse($reachable ? $this->board->reportWithin($stores, self::handles($this->readStoreUrl, $this->readStoreName, $began)) : Health::report($stores, null, null, null));
     }
 
     /**
@@ -70,11 +80,7 @@ final class HealthController extends AbstractController
         try {
             $statuses = array_map(Health::entry(...), $this->board->on($this->readStore())->statuses());
         } catch (\Throwable $e) {
-            return new JsonResponse([
-                'error' => 'SERVICE_UNAVAILABLE',
-                'message' => 'the read store did not answer: ' . $e->getMessage(),
-                'details' => ['errorCode' => 'STORE_UNAVAILABLE'],
-            ], 503);
+            return ErrorAnswer::unavailable('/health/subscriptions', $e);
         }
 
         return new JsonResponse(['subscriptions' => $statuses]);

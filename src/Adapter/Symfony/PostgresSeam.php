@@ -29,13 +29,13 @@ final class PostgresSeam implements StoreSeam
 
     public function packages(): array
     {
-        // the store server's pool and the feeds run on amphp's client over pecl-pq; boot and ops through PDO
-        return ['amphp/postgres' => '^2.2', 'ext-pdo_pgsql' => '*', 'ext-pq' => '*'];
+        // amphp's client over pecl-pq
+        return ['amphp/postgres' => '^2.2', 'ext-curl' => '*', 'ext-pq' => '*'];
     }
 
     public function extensions(): array
     {
-        return ['pdo_pgsql', 'raphf', 'pq'];
+        return ['raphf', 'pq'];
     }
 
     public function serviceName(): string
@@ -48,17 +48,15 @@ final class PostgresSeam implements StoreSeam
         return 'db-data';
     }
 
-    public function composeService(string $appName): string
+    public function composeService(string $secret): string
     {
-        return <<<'YAML'
+        return str_replace('__PASSWORD__', $secret, <<<'YAML'
           eventstore:
             image: postgres:16-alpine
             environment:
               POSTGRES_USER: app
-              POSTGRES_PASSWORD: app
+              POSTGRES_PASSWORD: "__PASSWORD__"
               POSTGRES_DB: app
-            ports:
-              - "5433:5432"
             volumes:
               - db-data:/var/lib/postgresql/data
             restart: unless-stopped
@@ -72,12 +70,28 @@ final class PostgresSeam implements StoreSeam
               start_period: 120s
               start_interval: 1s
 
+        YAML);
+    }
+
+    public function secret(): array
+    {
+        return ['name' => 'POSTGRES_PASSWORD', 'local' => 'app'];
+    }
+
+    public function localService(string $secret): string
+    {
+        return <<<YAML
+            environment:
+              POSTGRES_PASSWORD: "{$secret}"
+            ports:
+              - "127.0.0.1:5433:5432"
+
         YAML;
     }
 
-    public function environment(string $appName): array
+    public function environment(string $secret): array
     {
-        return ['DATABASE_URL' => 'postgresql://app:app@eventstore:5432/app'];
+        return ['DATABASE_URL' => 'postgresql://app:' . $secret . '@eventstore:5432/app'];
     }
 
     public function connectionService(): string

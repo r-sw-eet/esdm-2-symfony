@@ -12,11 +12,4 @@ interface Sql
      * @return list<array<string, mixed>>
      */
     public function rows(string $sql, array $params = [], int $deadlineMs = StoreConnection::READ_DEADLINE_MS): array;
-
-    /**
-     * @template T
-     * @param \Closure(Sql): T $work its statements run in one transaction, committed when it returns
-     * @return T
-     */
-    public function transaction(\Closure $work): mixed;
 }

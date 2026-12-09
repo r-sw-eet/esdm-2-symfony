@@ -6,10 +6,10 @@ namespace Esdm\Generator\Tests\Extensions;
 
 use Esdm\Generator\Adapter\SymfonyEventSourcingDb\SymfonyEventSourcingDbAdapter;
 use Esdm\Generator\Adapter\SymfonyPostgres\SymfonyPostgresAdapter;
-use Esdm\Generator\Adapter\Common\WiringLoader;
 use Esdm\Generator\Model\DocumentLoader;
 use Esdm\Generator\Model\Model;
 use Esdm\Generator\Model\ModelFactory;
+use Esdm\Generator\Rules\WiringFiles;
 
 /** The example models of proposals 0006 to 0010, generated once per test run. */
 final class Fixtures
@@ -22,9 +22,11 @@ final class Fixtures
 
     public static function model(string $example): Model
     {
-        $documents = (new DocumentLoader())->loadDirectory(dirname(__DIR__, 2) . '/examples/' . $example . '/model');
+        $folder = dirname(__DIR__, 2) . '/examples/' . $example . '/model';
+        $model = (new ModelFactory())->create((new DocumentLoader())->loadDirectory($folder));
+        $model->wiring = WiringFiles::load($folder);
 
-        return (new ModelFactory())->create($documents);
+        return $model;
     }
 
     /** @return array<string, string> */
@@ -32,10 +34,8 @@ final class Fixtures
     {
         $key = $example . '|' . $target;
         if (!isset(self::$files[$key])) {
-            $wiring = dirname(__DIR__, 2) . '/examples/' . $example . '/external-systems';
-            $options = ['namespace' => 'App', 'appName' => $example, 'wiring' => is_dir($wiring) ? WiringLoader::load($wiring) : ['outbound' => [], 'inbound' => []]];
             $adapter = $target === 'esdb' ? new SymfonyEventSourcingDbAdapter() : new SymfonyPostgresAdapter();
-            self::$files[$key] = $adapter->generate(self::model($example), $options)->files();
+            self::$files[$key] = $adapter->generate(self::model($example), ['namespace' => 'App', 'appName' => $example])->files();
         }
 
         return self::$files[$key];

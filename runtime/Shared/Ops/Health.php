@@ -21,9 +21,10 @@ final class Health
      * @param array<string, string> $stores e.g. eventStore and readStore, each OK or ERROR
      * @param list<array<string, mixed>>|null $subscriptions the stored statuses, null when the read store cannot say
      * @param list<array<string, mixed>>|null $processes the halted instances, null when the read store cannot say
+     * @param list<array{id: string, since: string, error: string}>|null $worker the worker when it is silent, null when the read store cannot say
      * @return array<string, mixed>
      */
-    public static function report(array $stores, ?array $subscriptions, ?array $processes, ?float $nowMs = null): array
+    public static function report(array $stores, ?array $subscriptions, ?array $processes, ?array $worker, ?float $nowMs = null): array
     {
         $nowMs ??= microtime(true) * 1000;
         $halted = [];
@@ -50,10 +51,15 @@ final class Health
                     $processes === [] => 'OK',
                     default => 'HALTED',
                 },
+                'worker' => match ($worker) {
+                    null => 'ERROR',
+                    [] => 'OK',
+                    default => 'DEGRADED',
+                },
             ],
             'haltedSubscriptions' => $halted,
             'haltedProcesses' => $processes ?? [],
-            'degraded' => $degraded,
+            'degraded' => [...$worker ?? [], ...$degraded],
         ];
     }
 

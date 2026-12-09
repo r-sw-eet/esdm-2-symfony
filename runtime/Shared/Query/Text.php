@@ -32,23 +32,11 @@ final class Text
         return self::pieces(self::fold($text, self::FIRST));
     }
 
-    /**
-     * The words of a stored text, each with its second spelling (or null when it has none).
-     *
-     * @return list<array{0: string, 1: ?string}>
-     */
-    public static function storedWords(string $text, bool $secondSpelling): array
+    /** @return list<string> the second spellings: only of the words that had an umlaut (0009 §2) */
+    public static function secondWords(string $text): array
     {
-        $first = self::words($text);
-        $second = $secondSpelling ? self::pieces(self::fold($text, self::SECOND)) : [];
-        $out = [];
-        foreach ($first as $i => $word) {
-            // the replacements are letters, so both folds cut at the same places
-            $alternative = $second[$i] ?? $word;
-            $out[] = [$word, $alternative === $word ? null : $alternative];
-        }
-
-        return $out;
+        // the replacements are letters, so both folds cut at the same places
+        return array_values(array_diff_assoc(self::pieces(self::fold($text, self::SECOND)), self::words($text)));
     }
 
     /** Sort copies kept between requests; the whole memo is cleared when full. */
@@ -76,9 +64,8 @@ final class Text
         foreach (self::words($text) as $word) {
             $words[] = (string) preg_replace_callback('/\d+/u', static function (array $m): string {
                 $out = '';
-                foreach (str_split($m[0], 99) as $run) {
-                    $digits = ltrim($run, '0');
-                    $digits = $digits === '' ? '0' : $digits;
+                $number = ltrim($m[0], '0');
+                foreach (str_split($number === '' ? '0' : $number, 99) as $digits) {
                     $out .= sprintf('%02d', strlen($digits)) . $digits;
                 }
 

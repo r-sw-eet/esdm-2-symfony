@@ -25,8 +25,14 @@ interface StoreSeam
     /** @return list<string> PHP extensions the image installs besides the shared ones */
     public function extensions(): array;
 
-    /** The compose service of the store, indented as a service under `services:`. */
-    public function composeService(string $appName): string;
+    /** The compose service of the store with its secret in place, indented as a service under `services:`. */
+    public function composeService(string $secret): string;
+
+    /** What `compose.override.yaml` changes of it: the known secret and a port on this machine. */
+    public function localService(string $secret): string;
+
+    /** @return array{name: string, local: string} the variable a deployment gives the secret in, and the value of local work */
+    public function secret(): array;
 
     public function serviceName(): string;
 
@@ -34,7 +40,7 @@ interface StoreSeam
     public function volume(): string;
 
     /** @return array<string, string> environment of both roles to reach the store */
-    public function environment(string $appName): array;
+    public function environment(string $secret): array;
 
     /** The services.yaml entry of StoreConnection. */
     public function connectionService(): string;

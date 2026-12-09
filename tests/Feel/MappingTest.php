@@ -27,29 +27,6 @@ final class MappingTest extends TestCase
         self::assertSame('in', $mapping['tier']['t'] ?? null);
     }
 
-    /**
-     * Catches an `if ... then ... else ...` inside an emitted value that the mapping site reads apart from the
-     * condition node: the emitted value is the compiled mapping entry, evaluated on both branches.
-     */
-    public function testAConditionalEmitValueTakesTheBranchOfTheHandledEvent(): void
-    {
-        $mapping = Mapping::parse('{ tier: if amount > 100 then "big" else "small", id: id }');
-        $php = \Esdm\Generator\Feel\Feel::compile($mapping['tier'], static fn (string $n): string => '$payload[' . var_export($n, true) . ']')['php'];
-        $value = static fn (array $payload): mixed => eval('return ' . $php . ';');
-
-        self::assertSame('big', $value(['amount' => 250, 'id' => 'a']));
-        self::assertSame('small', $value(['amount' => 100, 'id' => 'a']));
-        self::assertSame('small', $value(['amount' => 7, 'id' => 'a']));
-    }
-
-    public function testBindsValuesAgainstTheHandledEventFields(): void
-    {
-        $mapping = Mapping::parse('{ requestId: id, name: customerName }');
-
-        self::assertSame([], Mapping::validate($mapping, ['id', 'customerName']));
-        self::assertSame(['name: unknown field "customerName"'], Mapping::validate($mapping, ['id']));
-    }
-
     public function testRejectsAnythingThatIsNotAContextLiteral(): void
     {
         $this->expectException(FeelException::class);

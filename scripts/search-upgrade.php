@@ -4,16 +4,17 @@ declare(strict_types=1);
 
 /**
  * Search-upgrade test (both targets): boots the generated library app, fills the catalog, turns its
- * read model back into the schema an older generator made (no word columns, no vocabulary, no lookup
- * indexes), boots the projector again with writes going on, and checks that the search finds every
- * row and the vocabulary counts equal a fresh build. A second boot must change nothing.
+ * read model back into the schema an older generator made (no derived fields, no vocabulary, no mark, no
+ * word indexes), boots the worker again with writes going on, and checks that the search finds every row
+ * and the vocabulary has exactly the words of the rows. A second boot must change nothing.
  *
  * Usage: php scripts/search-upgrade.php [--only=symfony|symfony-esdb] [--keep]   (exit 0 = PASS)
  */
 
 require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/ConformanceParts.php';
 
-use Symfony\Component\Yaml\Yaml;
+use Esdm\Generator\Conformance\ConformanceParts;
 
 const TARGETS = [
     'symfony' => ['target' => 'symfony-postgres', 'slug' => 'symfony', 'port' => 18127, 'worker' => 'worker'],
@@ -55,7 +56,7 @@ function sh(string $cmd, ?string $stdin = null): string
     return $out;
 }
 
-function post(int $port, string $path, array $body): int
+function postTo(int $port, string $path, array $body): int
 {
     $json = (string) json_encode($body);
     $socket = @stream_socket_client('tcp://127.0.0.1:' . $port, $errno, $error, 30);
@@ -82,11 +83,15 @@ function search(int $port, string $q): ?array
 function addCopies(int $port, int $from, int $count): void
 {
     for ($i = $from; $i < $from + $count; $i++) {
-        $status = post($port, '/circulation/add-copy', [
+        $body = [
             'titleId' => sprintf('00000000-0000-4000-8000-%012d', $i), 'title' => 'Upgradeprobe Band ' . $i . ' Wörterbuch',
             'authors' => 'Autorin Nummer' . $i, 'subjects' => ['Probe', 'Thema' . ($i % 4)], 'genre' => $i % 2 === 0 ? 'Roman' : 'Krimi',
             'branch' => 'Hiltrup', 'lat' => 51.9, 'lng' => 7.6, 'inventoryNumber' => 'UP-' . $i, 'shelfMark' => 'U ' . $i,
-        ]);
+        ];
+        // a thread of the api that served nothing yet answers 503 STARTING until the rows are upgraded
+        for ($tries = 0; ($status = postTo($port, '/circulation/add-copy', $body)) === 503 && $tries < 60; $tries++) {
+            sleep(1);
+        }
         if ($status !== 200) {
             throw new RuntimeException("add-copy $i answered $status");
         }
@@ -113,23 +118,34 @@ function check(bool $ok, string $what, array &$failures): void
     }
 }
 
-/** Mongo: each doc's words, the indexes, and how many docs still lack words. */
+function mongo(string $compose, string $js): string
+{
+    return trim(sh("$compose exec -T readstore mongosh --quiet app --eval " . escapeshellarg($js)));
+}
+
+/**
+ * The derived fields of each copy, the vocabulary beside the words the rows hold, the word indexes and the mark.
+ *
+ * @return array{rows: string, bare: string, vocabulary: string, held: string, indexes: string, mark: string}
+ */
 function mongoState(string $compose): array
 {
-    $eval = static fn (string $js): string => trim(sh("$compose exec -T mongo mongosh --quiet library --eval " . escapeshellarg($js)));
+    $words = "r => ['_words', '_second'].flatMap(p => Object.values(r[p] || {}).flat(Infinity))";
+    $state = mongo($compose, "const held = $words; const rows = db.rm_catalog.find().sort({inventoryNumber: 1, titleId: 1}).toArray();"
+        . "print(JSON.stringify({rows: rows.map(r => r.titleId + ' ' + JSON.stringify([r._sort, r._words, r._second])).sort().join('\\n'),"
+        . "bare: String(db.rm_catalog.countDocuments({_words: {\$exists: false}})),"
+        . "vocabulary: db.rm_catalog_vocabulary.find({_id: {\$type: 'string'}}).toArray().map(w => w._id).sort().join(','),"
+        . "held: [...new Set(rows.flatMap(held).filter(w => typeof w === 'string' && w !== ''))].sort().join(','),"
+        . "indexes: db.rm_catalog.getIndexes().map(i => Object.keys(i.key)[0]).filter(k => k.startsWith('_words') || k.startsWith('_second')).sort().join(','),"
+        . "mark: String((db.derived_fields.findOne({_id: 'rm_catalog'}) || {}).definition)}))");
 
-    return [
-        'rows' => $eval("db.rm_catalog.find({}, {_id: 0, id: 1, _words: 1, _branch: 1}).sort({id: 1}).toArray().map(d => d.id + ' ' + (d._words || []).join(',') + ' | ' + (d._branch || []).join(',')).join('\\n')"),
-        'unworded' => $eval("db.rm_catalog.countDocuments({_words: {\$exists: false}})"),
-        'indexes' => $eval("[...db.rm_catalog.getIndexes(), ...db.rm_titles.getIndexes()].map(i => i.name).filter(n => ['_words_1', '_branch_1', 'isbn_1'].includes(n)).sort().join(',')"),
-    ];
+    return json_decode($state, true, flags: JSON_THROW_ON_ERROR);
 }
 
 function mongoOldSchema(string $compose): void
 {
-    sh("$compose exec -T mongo mongosh --quiet library --eval " . escapeshellarg(
-        "db.rm_catalog.updateMany({}, {\$unset: {_words: '', _branch: ''}}); db.rm_catalog.dropIndex('_words_1'); db.rm_catalog.dropIndex('_branch_1'); db.rm_titles.dropIndex('isbn_1');",
-    ));
+    mongo($compose, "db.rm_catalog.updateMany({}, {\$unset: {_words: '', _second: '', _sort: ''}}); db.rm_catalog_vocabulary.drop(); db.derived_fields.deleteOne({_id: 'rm_catalog'});"
+        . "db.rm_catalog.getIndexes().filter(i => Object.keys(i.key).some(k => k.startsWith('_') && k !== '_id')).forEach(i => db.rm_catalog.dropIndex(i.name));");
 }
 
 $failures = [];
@@ -147,22 +163,26 @@ foreach (TARGETS as $name => $cfg) {
     sh('ESDM_BIN=' . escapeshellarg("$repo/tools/esdm") . ' php ' . escapeshellarg("$repo/bin/esdmgen") . ' generate ' . escapeshellarg($work)
         . ' --target ' . $cfg['target'] . ' --model ' . escapeshellarg("$library/model") . ' --wiring ' . escapeshellarg("$library/external-systems")
         . ' --out ' . escapeshellarg("$work/generated"));
-    $spec = Yaml::parseFile("$stack/compose.yaml");
+    $spec = ConformanceParts::merged($stack, 'esdm-2-symfony-search-upgrade-' . $name);
     foreach ($spec['services'] as $service => &$svc) {
         if ($service === 'api') {
             $svc['ports'] = ["127.0.0.1:$port:8000"];
         } else {
             unset($svc['ports']);
         }
+        // a closed port: the run never calls a real provider
+        if (isset($svc['build'])) {
+            $svc['environment']['MAILER_BASE_URL'] = 'http://127.0.0.1:1';
+        }
     }
     unset($svc);
-    file_put_contents("$stack/compose.yaml", Yaml::dump($spec, 6, 2));
+    file_put_contents("$stack/compose.yaml", json_encode($spec, JSON_THROW_ON_ERROR));
 
     try {
         say("$name: booting on :$port");
         sh("$compose down -v --remove-orphans");
         sh("$compose up -d --build --quiet-pull");
-        waitFor('the api', 600, static fn (): bool => @file_get_contents("http://127.0.0.1:$port/_dev/catalog") !== false);
+        waitFor('the api', 600, static fn (): bool => @file_get_contents("http://127.0.0.1:$port/health/ready") !== false);
 
         addCopies($port, 0, BEFORE);
         waitFor('the first copies', 120, static fn (): bool => (search($port, PROBE)['total'] ?? 0) === BEFORE);
@@ -180,13 +200,14 @@ foreach (TARGETS as $name => $cfg) {
         $after = mongoState($compose);
         $log = sh("$compose logs --no-color --since $since {$cfg['worker']}");
 
-        check(str_contains($log, 'words for ' . BEFORE . ' rows'), "$name: the boot gave words to the " . BEFORE . ' old rows', $failures);
-        check($after['unworded'] === '0', "$name: no row is left without words", $failures);
-        $lines = static fn (string $text): array => array_map('trim', explode("\n", trim($text)));
+        check(str_contains($log, 'rm_catalog: upgrade done'), "$name: the boot upgraded the rows", $failures);
+        check($after['bare'] === '0', "$name: no row is left without words", $failures);
+        $lines = static fn (string $text): array => explode("\n", $text);
         $lost = array_diff($lines($fresh['rows']), $lines($after['rows']));
-        check($lost === [], "$name: every old row has the words a fresh build gave it" . ($lost === [] ? '' : ': ' . implode(' / ', array_slice($lost, 0, 2))), $failures);
-        check(($after['indexes'] ?? '') === '_branch_1,_words_1,isbn_1',
-            "$name: the word and lookup indexes are back", $failures);
+        check($lost === [], "$name: every old row has the derived fields a fresh build gave it" . ($lost === [] ? '' : ': ' . implode(' / ', array_slice($lost, 0, 2))), $failures);
+        check($after['vocabulary'] !== '' && $after['vocabulary'] === $after['held'], "$name: the vocabulary has exactly the words of the rows", $failures);
+        check($after['indexes'] !== '' && $after['indexes'] === $fresh['indexes'], "$name: the word indexes are back", $failures);
+        check($after['mark'] === $fresh['mark'], "$name: the mark is back", $failures);
         $hit = search($port, 'Wörterbuch Nummer3');
         check(($hit['total'] ?? 0) > 0, "$name: a search over old rows finds them by word", $failures);
 
@@ -195,7 +216,7 @@ foreach (TARGETS as $name => $cfg) {
         $before = $after;
         sh("$compose restart {$cfg['worker']}");
         sleep(20);
-        check(!str_contains(sh("$compose logs --no-color --since $since {$cfg['worker']}"), 'words for'), "$name: the second boot reports no rows", $failures);
+        check(!str_contains(sh("$compose logs --no-color --since $since {$cfg['worker']}"), 'rm_catalog: upgrade'), "$name: the second boot upgrades nothing", $failures);
         $again = mongoState($compose);
         check($again === $before, "$name: the second boot changes nothing", $failures);
     } finally {

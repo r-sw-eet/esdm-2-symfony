@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Esdm\Generator\Feel;
 
+use Esdm\Generator\Model\Field;
+use Esdm\Generator\Support\Str;
+
 /**
  * A FEEL context literal - `{ requestId: id, name: customerName }` - as used by extension
  * proposal 0005 to say what a reaction's emitted command carries. Values are ordinary FEEL
@@ -32,7 +35,7 @@ final class Mapping
                 throw new FeelException(sprintf('Mapping entry is not "key: expression": "%s"', trim($entry)));
             }
             $key = trim(substr($entry, 0, $colon));
-            if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $key) !== 1) {
+            if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $key) !== 1) {
                 throw new FeelException(sprintf('Mapping key is not a field name: "%s"', $key));
             }
             if (isset($entries[$key])) {
@@ -49,16 +52,41 @@ final class Mapping
     }
 
     /**
-     * @param array<string, array<string, mixed>> $mapping
-     * @param list<string> $allowedFields
-     * @param array<string, string> $fieldTypes the event's fields by name, for the arithmetic gate
-     * @return list<string> binding errors, prefixed with the key they came from
+     * A value of a 0005 mapping as PHP over the payload of the handled event.
+     *
+     * @param array<string, mixed> $ast
      */
-    public static function validate(array $mapping, array $allowedFields, array $fieldTypes = []): array
+    public static function value(array $ast): string
+    {
+        return Feel::compile($ast, self::field(...));
+    }
+
+    public static function field(string $name): string
+    {
+        return '($event->payload[' . var_export(Str::camel($name), true) . '] ?? null)';
+    }
+
+    /** One entry of a payload as PHP: a null for an optional field that has a type leaves the field out. */
+    public static function entry(string $key, string $php, ?Field $field): string
+    {
+        return $field === null || $field->required || $field->jsonType === 'mixed'
+            ? var_export($key, true) . ' => ' . $php
+            : '...Feel::given(' . var_export($key, true) . ', ' . $php . ')';
+    }
+
+    /**
+     * The findings on every value, prefixed with the key they came from.
+     *
+     * @param array<string, array<string, mixed>> $mapping
+     * @param array<string, array<string, mixed>> $scope
+     * @param array<string, array<string, mixed>> $target the types of the fields the mapping fills
+     * @return list<string>
+     */
+    public static function check(array &$mapping, array $scope, array $target = []): array
     {
         $errors = [];
-        foreach ($mapping as $key => $value) {
-            foreach (Feel::validate($value, $allowedFields, $fieldTypes) as $error) {
+        foreach ($mapping as $key => &$value) {
+            foreach (Checker::check($value, $scope, $target[$key] ?? 'value') as $error) {
                 $errors[] = $key . ': ' . $error;
             }
         }

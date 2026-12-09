@@ -4,8 +4,7 @@
 # uses this repo's own tools/esdm lint binary — no sibling repo required.
 #
 # The generator is pure PHP and runs locally; only the *generated* apps need
-# Docker + pdo_pgsql. BPMN-authored apps generate from their already-mapped
-# model/ — run `bin/esdmgen bpmn:map` separately when the .bpmn changes.
+# Docker + pdo_pgsql. BPMN-authored apps generate from their already-mapped model/.
 #
 # Two modes:
 #   (default)  write each app's output into examples/<app>/generated/ (gitignored)
@@ -28,8 +27,8 @@ export ESDM_BIN="${ESDM_BIN:-$PWD/tools/esdm}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# The family example set: the same 11 apps every ESDM generator emits on both of its targets.
-FAMILY=(commerce directory external-systems factory library manufacturing orders search todo trials users)
+# The family example set: the same 12 apps every ESDM generator emits on both of its targets.
+FAMILY=(commerce courses directory external-systems factory library manufacturing orders search todo trials users)
 apps=()
 for app in "${FAMILY[@]}"; do
     [ -f "examples/$app/esdmgen.yaml" ] || { echo "$app: examples/$app/esdmgen.yaml missing" >&2; exit 1; }

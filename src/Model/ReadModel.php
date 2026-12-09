@@ -30,6 +30,18 @@ final class ReadModel
         return $this->annotations[$key] ?? null;
     }
 
+    /** The column that addresses a row: the identity, else the first one. */
+    public function key(): string
+    {
+        foreach ($this->columns as $column) {
+            if ($column->isIdentity) {
+                return $column->name;
+            }
+        }
+
+        return $this->columns->fields[0]->name ?? 'id';
+    }
+
     /** The JSON Schema `format` of a column, such as `date`. */
     public function format(string $column): ?string
     {

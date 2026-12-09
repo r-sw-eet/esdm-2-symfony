@@ -4,11 +4,18 @@ declare(strict_types=1);
 
 namespace App\Shared\Query;
 
+use App\Shared\Feel\Feel;
+use App\Shared\Rows\Rows;
+use App\Shared\Values\Values;
+use MongoDB\Collection;
+
 /**
- * Runs one query of proposals 0008 and 0009 over the rows of its read model: binds the request to
- * the declared parameters (400 on a misfit), applies the FEEL constraints, matches the words of
- * `q`, counts the facets, sorts by the phone-book order and pages. The behaviour is defined by the
- * proposals, so it is computed here rather than by a store.
+ * Answers the queries of proposals 0008 and 0009 from the read store: the store filters, orders, pages and
+ * counts; only a search scores here, over the rows that hold a word of it.
+ *
+ * @phpstan-type Constraint array{name: string, params: list<string>, fields: list<string>, filter: \Closure}
+ * @phpstan-type QueryWord array{word: string, synonyms: list<string>, factor: float}
+ * @phpstan-type Scored array{doc: array<string, mixed>, score: float, matchedIn: list<string>, distance: int|null}
  */
 final class QueryEngine
 {
@@ -18,172 +25,57 @@ final class QueryEngine
     /** Word factors kept between requests; the whole memo is cleared when full. */
     public const FACTOR_LIMIT = 200_000;
 
+    /** Ranked rows that surely fit into one document of MongoDB (16 MB). */
+    private const ONE_DOCUMENT_ROWS = 10_000;
+    /** Farther than any point of the earth, in meters: a row without a point comes after all others. */
+    private const NO_POINT = 1e9;
+
     /** @var array<string, float> */
     private static array $factors = [];
 
     /**
      * @param array<string, mixed> $spec the query, as the generator compiled it
-     * @param list<array{name: string, params: list<string>, fields: list<string>, test: \Closure}> $constraints
-     * @param list<array<string, mixed>>|RowSource $rows the rows, or the store that hands out those a query needs
-     * @param array<string, list<string>> $raw the request's query string, split
+     * @param list<Constraint> $constraints
+     * @param array<string, list<string>> $raw the query string of the request, split
      * @return array<string, mixed>
      */
-    public static function run(array $spec, array $constraints, array|RowSource $rows, array $raw): array
+    public static function run(array $spec, array $constraints, Collection $rows, array $raw): array
     {
         try {
-            return self::answer($spec, $constraints, $rows, $raw);
+            $p = self::parseParams($spec, $raw);
         } catch (BadQuery $e) {
             $e->query = (string) $spec['query'];
 
             throw $e;
         }
+        $answer = $spec['search'] !== null && $spec['kind'] === 'list'
+            ? self::search($spec, $constraints, $rows, $p)
+            : self::page($spec, $constraints, $rows, $p);
+        // the declared columns in their order; what the store keeps beside them stays there
+        $nothing = array_fill_keys($spec['columns'], null);
+        $answer['items'] = array_map(static fn (array $doc): array => array_replace($nothing, array_intersect_key($doc, $nothing)), $answer['items']);
+
+        return $answer;
     }
 
     /**
      * @param array<string, mixed> $spec
-     * @param list<array{name: string, params: list<string>, fields: list<string>, test: \Closure}> $constraints
-     * @param list<array<string, mixed>>|RowSource $rows
-     * @param array<string, list<string>> $raw
-     * @return array<string, mixed>
+     * @param list<Constraint> $constraints
+     * @param array<string, mixed> $p
+     * @return array{items: list<array<string, mixed>>, total: int}
      */
-    private static function answer(array $spec, array $constraints, array|RowSource $rows, array $raw): array
+    private static function page(array $spec, array $constraints, Collection $rows, array $p): array
     {
-        $p = self::parseParams($spec, $raw);
-        $applied = array_values(array_filter(
-            $constraints,
-            static fn (array $c): bool => array_diff($c['params'], array_keys($p)) === [],
-        ));
-
-        $filters = self::storeFilters($spec, $applied, $p);
-
+        $key = (string) $spec['key'];
+        $filter = $spec['keyLookup'] === null ? self::filter($constraints, $p)
+            : (array_key_exists($spec['keyLookup'], $p) ? [$key => $p[$spec['keyLookup']]] : []);
+        $columns = ['_id' => 0] + array_fill_keys($spec['columns'], 1);
         if ($spec['kind'] === 'one') {
-            return self::one($spec, $applied, self::oneRows($spec, $rows, $p, $filters), $p);
+            // the count of every match beside the row: an ambiguous key shows as a total above 1
+            return Rows::page($rows, $filter, [$key => 1], 1, 0, $columns);
         }
 
-        $search = $spec['search'] ?? null;
-        if ($search !== null && ($search['stemming'] ?? false)) {
-            $search['synonyms'] = self::stemmedSynonyms($search['synonyms'] ?? []);
-        }
-        $words = null;
-        if ($search !== null && isset($p['q']) && trim((string) $p['q']) !== '') {
-            $words = self::queryWords($search, (string) $p['q']);
-        }
-        $order = self::storeOrder($spec, $applied, $filters, $words, $p);
-        if ($order !== null && $rows instanceof PageSource) {
-            $size = (int) $p['pageSize'];
-            $skip = (int) $p['page'] - 1;
-
-            return $rows->page($filters, $order, $size, $skip > intdiv(PHP_INT_MAX, $size) ? PHP_INT_MAX : $skip * $size);
-        }
-        $source = $rows;
-        $slim = $search !== null && $source instanceof SlimSource && isset($spec['slim']);
-        if ($slim && $words === null) {
-            $answer = self::wordless($spec, $applied, $source, $p);
-            if ($answer !== null) {
-                return $answer;
-            }
-        }
-        [$rows, $index] = $slim
-            ? self::slimCandidates($search, $words, $source, $filters, $spec['slim'])
-            : self::candidates($search, $words, $source, $filters);
-
-        $scored = [];
-        foreach ($rows as $candidate) {
-            $row = $candidate instanceof SlimCandidate ? $candidate->row : $candidate;
-            $hit = ['row' => $row, 'score' => 0.0, 'matchedIn' => [], 'distance' => null];
-            if ($words !== null) {
-                $stored = $candidate instanceof SlimCandidate ? self::storedOf($search, $candidate->words) : self::storedFor($search, $row);
-                $match = self::match($search, (array) $index, $stored, $words);
-                if ($match === null) {
-                    continue;
-                }
-                $hit['score'] = $match['score'];
-                $hit['matchedIn'] = $match['matchedIn'];
-            }
-            if (isset($p['near'])) {
-                $hit['distance'] = self::distanceM($spec['geo'], $p['near'], $row);
-            }
-            $scored[] = $hit;
-        }
-
-        $matching = array_values(array_filter($scored, static fn (array $h): bool => self::passes($applied, $h['row'], $p)));
-        $matching = self::sorted($spec, $matching, isset($p['sort']) ? (string) $p['sort'] : null);
-
-        $size = (int) $p['pageSize'];
-        $skip = (int) $p['page'] - 1;
-        $page = array_slice($matching, $skip > intdiv(PHP_INT_MAX, $size) ? PHP_INT_MAX : $skip * $size, $size);
-        if ($slim) {
-            $page = self::wholePage($source, (string) $spec['key'], $page, static fn (array $row): bool => self::passes($applied, $row, $p)
-                && ($words === null || self::match($search, (array) $index, self::storedFor($search, $row), $words) !== null));
-        }
-
-        $body = ['items' => array_map(static fn (array $h): array => $h['row'], $page), 'total' => count($matching)];
-        if (($spec['facets'] ?? []) !== []) {
-            $body['facets'] = self::facets($spec['facets'], $applied, $scored, $p);
-        }
-        $hasWords = $words !== null && $words !== [];
-        if ($hasWords || isset($p['near'])) {
-            $body['hits'] = array_map(static function (array $h): array {
-                // every hit names its fields; with no words in q that list is empty
-                $entry = ['matchedIn' => $h['matchedIn']];
-                if ($h['distance'] !== null) {
-                    $entry['distance'] = $h['distance'];
-                }
-
-                return $entry;
-            }, $page);
-        }
-
-        return $body;
-    }
-
-    // ---- the selector's operators (0008 §2) ------------------------------------------
-
-    public static function eq(mixed $a, mixed $b): bool
-    {
-        if ((is_int($a) || is_float($a)) && (is_int($b) || is_float($b))) {
-            return $a == $b;
-        }
-
-        return $a === $b;
-    }
-
-    public static function compare(mixed $a, mixed $b, string $op): bool
-    {
-        if ($a === null || $b === null) {
-            return false;
-        }
-        $numeric = (is_int($a) || is_float($a)) && (is_int($b) || is_float($b));
-        $c = $numeric ? $a <=> $b : strcmp((string) $a, (string) $b);
-
-        return match ($op) {
-            '<' => $c < 0,
-            '<=' => $c <= 0,
-            '>' => $c > 0,
-            default => $c >= 0,
-        };
-    }
-
-    public static function contains(mixed $list, mixed $value): bool
-    {
-        foreach (is_array($list) ? $list : [] as $item) {
-            if (self::eq($item, $value)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    public static function some(mixed $list, \Closure $predicate): bool
-    {
-        foreach (is_array($list) ? $list : [] as $item) {
-            if ($predicate($item)) {
-                return true;
-            }
-        }
-
-        return false;
+        return Rows::page($rows, $filter, self::order(self::sortKeys($spec, $p), $key), (int) $p['pageSize'], self::offset($p), $columns);
     }
 
     // ---- parameters (0008 §3, §5; 0009 §3, §6) ---------------------------------------
@@ -200,9 +92,11 @@ final class QueryEngine
             $declared['page'] ??= ['type' => 'integer', 'minimum' => 1, 'default' => 1, 'hasDefault' => true];
             $declared['pageSize'] ??= ['type' => 'integer', 'minimum' => 1, 'maximum' => 200, 'default' => 50, 'hasDefault' => true];
         }
-        foreach (array_keys($raw) as $key) {
-            if (!array_key_exists((string) $key, $declared)) {
-                throw new BadQuery((string) $key, 'is not a parameter of ' . $spec['query'], 'UNKNOWN_PARAMETER');
+        $given = array_map(strval(...), array_keys($raw));
+        sort($given, SORT_STRING);
+        foreach ($given as $key) {
+            if (!array_key_exists($key, $declared)) {
+                throw new BadQuery($key, 'is not a parameter of ' . $spec['query'], 'UNKNOWN_PARAMETER');
             }
         }
 
@@ -220,7 +114,7 @@ final class QueryEngine
         if (isset($p['near'])) {
             $p['near'] = self::point((string) $p['near']);
         }
-        if (isset($p['sort']) && !isset($p['near']) && in_array('distance', self::sortNames((string) $p['sort']), true)) {
+        if (isset($p['sort']) && !isset($p['near']) && in_array('distance', array_column($spec['sorts'][$p['sort']] ?? [], 'kind'), true)) {
             throw new BadQuery('near', 'sort by distance needs near', whole: true);
         }
 
@@ -234,7 +128,7 @@ final class QueryEngine
     private static function convert(string $name, array $schema, array $values): mixed
     {
         if (($schema['type'] ?? 'string') === 'array') {
-            $items = ['type' => $schema['items'] ?? 'string'];
+            $items = ['type' => $schema['items'] ?? 'string'] + $schema;
 
             return array_map(static fn (string $v): mixed => self::scalar($name, $items, $v), $values);
         }
@@ -250,20 +144,22 @@ final class QueryEngine
     {
         $type = $schema['type'] ?? 'string';
         $typed = match ($type) {
-            // digits past the integer range do not convert: they would wrap into a float
-            'integer' => preg_match('/^-?\d+$/', $value) === 1 && is_numeric($value) && is_int($value + 0) ? (int) $value : throw new BadQuery($name, 'must be an integer'),
-            'number' => is_numeric($value) && preg_match('/^\s|\s$/', $value) !== 1 ? $value + 0 : throw new BadQuery($name, 'must be a number'),
+            'integer' => self::integer($name, $value),
+            'number' => preg_match('/^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$/D', $value) === 1 && is_finite((float) $value)
+                ? (float) $value + 0.0
+                : throw new BadQuery($name, 'must be a number'),
             'boolean' => match ($value) {
                 'true' => true,
                 'false' => false,
                 default => throw new BadQuery($name, 'must be true or false'),
             },
-            default => Text::nfc($value),
+            default => match ($schema['format'] ?? null) {
+                'date' => Values::isDay($value) ? $value : throw new BadQuery($name, 'must be a date like 2026-01-31'),
+                'date-time' => Values::inUtc($value) ?? throw new BadQuery($name, 'must be a date-time with a time zone'),
+                default => Text::nfc($value),
+            },
         };
 
-        if (isset($schema['enum']) && !in_array($typed, $schema['enum'], true)) {
-            throw new BadQuery($name, 'must be one of: ' . implode(' | ', array_map('strval', $schema['enum'])));
-        }
         if (isset($schema['minimum']) && is_numeric($typed) && $typed < $schema['minimum']) {
             throw new BadQuery($name, 'must be at least ' . $schema['minimum']);
         }
@@ -273,14 +169,31 @@ final class QueryEngine
         if (isset($schema['maxLength']) && is_string($typed) && mb_strlen($typed) > $schema['maxLength']) {
             throw new BadQuery($name, 'must be at most ' . $schema['maxLength'] . ' characters');
         }
+        if (isset($schema['enum']) && !Feel::within($typed, $schema['enum'])) {
+            throw new BadQuery($name, 'must be one of: ' . implode(' | ', array_map(strval(...), $schema['enum'])));
+        }
 
         return $typed;
+    }
+
+    private static function integer(string $name, string $value): int
+    {
+        if (preg_match('/^-?(0|[1-9]\d*)$/D', $value) !== 1) {
+            throw new BadQuery($name, 'must be an integer');
+        }
+        // digits beyond the range of an integer give its end; only a page may be that far, and it is empty (0008 section 5)
+        $number = (int) $value;
+        if ($name !== 'page' && abs((float) $value) >= 2 ** 53) {
+            throw new BadQuery($name, 'must be an integer');
+        }
+
+        return $number;
     }
 
     /** @return array{0: float, 1: float} */
     private static function point(string $near): array
     {
-        if (preg_match('/^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/', $near, $m) !== 1) {
+        if (preg_match('/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/D', $near, $m) !== 1) {
             throw new BadQuery('near', 'must be a point <lat>,<lng>');
         }
         $lat = (float) $m[1];
@@ -292,354 +205,472 @@ final class QueryEngine
         return [$lat, $lng];
     }
 
-    // ---- constraints and one-row queries (0008 §1, §2, §5) ------------------------------
+    // ---- filter and order of the store (0008 §2, §4) ----------------------------------
 
     /**
-     * The store forms of the applied constraints. A facet counts the rows its own constraint
-     * drops, so a constraint on a facet field stays with the engine.
+     * The filter of every constraint whose parameters are all present; a facet leaves out those on its own field.
      *
-     * @param array<string, mixed> $spec
-     * @param list<array<string, mixed>> $applied
+     * @param list<Constraint> $constraints
      * @param array<string, mixed> $p
-     * @return list<array{op: string, column: string, value: mixed}>
+     * @return array<string, mixed>
      */
-    private static function storeFilters(array $spec, array $applied, array $p): array
+    private static function filter(array $constraints, array $p, ?string $except = null): array
     {
-        $facets = array_keys($spec['facets'] ?? []);
-        $out = [];
-        foreach ($applied as $constraint) {
-            $filter = $constraint['filter'] ?? null;
-            if ($filter === null || array_intersect($constraint['fields'], $facets) !== [] || !array_key_exists($filter['param'], $p)) {
+        $filter = [];
+        foreach ($constraints as $constraint) {
+            if (array_diff($constraint['params'], array_keys($p)) === [] && ($except === null || !in_array($except, $constraint['fields'], true))) {
+                $filter = Rows::both($filter, $constraint['filter']($p));
+            }
+        }
+
+        return $filter;
+    }
+
+    /**
+     * What a comparison of a parameter with a literal leaves: every row, or none (0008 §2).
+     *
+     * @return array<string, mixed>
+     */
+    public static function given(bool $holds): array
+    {
+        return ['_id' => ['$exists' => $holds]];
+    }
+
+    /**
+     * @param array<string, mixed> $spec
+     * @param array<string, mixed> $p
+     * @return list<array{kind: string, field: string, desc: bool}>
+     */
+    private static function sortKeys(array $spec, array $p): array
+    {
+        return $spec['sorts'][$p['sort'] ?? ''] ?? [];
+    }
+
+    /**
+     * The sort copy of a text, then its bytes, then the key.
+     *
+     * @param list<array{kind: string, field: string, desc: bool}> $keys
+     * @return array<string, int>
+     */
+    private static function order(array $keys, string $key): array
+    {
+        $order = [];
+        foreach ($keys as $k) {
+            if ($k['kind'] === 'relevance' || $k['kind'] === 'distance') {
                 continue;
             }
-            $out[] = ['op' => $filter['op'], 'column' => $filter['column'], 'value' => $p[$filter['param']]];
-        }
-
-        return $out;
-    }
-
-    /**
-     * The order a store answers a list in by itself, or null when the engine must see every row: words to
-     * match, a distance, facets, or a constraint whose store form only narrows the rows down.
-     *
-     * @param array<string, mixed> $spec
-     * @param list<array<string, mixed>> $applied
-     * @param list<array{op: string, column: string, value: mixed}> $filters
-     * @param list<string>|null $words
-     * @param array<string, mixed> $p
-     * @return list<array{column: string, desc: bool, text: bool}>|null
-     */
-    private static function storeOrder(array $spec, array $applied, array $filters, ?array $words, array $p): ?array
-    {
-        if ($words !== null || isset($p['near']) || ($spec['facets'] ?? []) !== [] || count($filters) !== count($applied)) {
-            return null;
-        }
-        foreach ($applied as $constraint) {
-            if (($constraint['filter']['exact'] ?? false) !== true) {
-                return null;
-            }
-        }
-
-        return $spec['storeSorts'][isset($p['sort']) ? (string) $p['sort'] : ''] ?? null;
-    }
-
-    /**
-     * @param list<array{name: string, params: list<string>, fields: list<string>, test: \Closure}> $applied
-     * @param array<string, mixed> $row
-     * @param array<string, mixed> $p
-     */
-    private static function passes(array $applied, array $row, array $p): bool
-    {
-        foreach ($applied as $constraint) {
-            if (!($constraint['test'])($row, $p)) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * The rows a one-row query reads: by its lookup column when the store can, else all of them.
-     *
-     * @param array<string, mixed> $spec
-     * @param list<array<string, mixed>>|RowSource $rows
-     * @param array<string, mixed> $p
-     * @param list<array{op: string, column: string, value: mixed}> $filters
-     * @return list<array<string, mixed>>
-     */
-    private static function oneRows(array $spec, array|RowSource $rows, array $p, array $filters): array
-    {
-        if (!$rows instanceof RowSource) {
-            return $rows;
-        }
-        $lookup = $spec['lookup'] ?? null;
-        if ($lookup === null) {
-            return $filters === [] ? $rows->all() : $rows->matching($filters);
-        }
-        $value = $p[$lookup['param']] ?? null;
-        if (!is_scalar($value)) {
-            // an absent key matches nothing; an absent constraint parameter leaves every row
-            return ($spec['keyLookup'] ?? null) !== null ? [] : $rows->all();
-        }
-
-        return $rows->whereEquals((string) $lookup['column'], (string) $value);
-    }
-
-    /**
-     * @param array<string, mixed> $spec
-     * @param list<array{name: string, params: list<string>, fields: list<string>, test: \Closure}> $applied
-     * @param list<array<string, mixed>> $rows
-     * @param array<string, mixed> $p
-     * @return array{items: list<array<string, mixed>>, total: int}
-     */
-    private static function one(array $spec, array $applied, array $rows, array $p): array
-    {
-        $lookup = $spec['keyLookup'] ?? null;
-        $matching = [];
-        foreach ($rows as $row) {
-            $hit = $lookup !== null
-                ? array_key_exists($lookup, $p) && (string) ($row[$spec['key']] ?? '') === (string) $p[$lookup]
-                : self::passes($applied, $row, $p);
-            if ($hit) {
-                $matching[] = $row;
-            }
-        }
-        usort($matching, static fn (array $a, array $b): int => strcmp((string) $a[$spec['key']], (string) $b[$spec['key']]));
-
-        return ['items' => array_slice($matching, 0, 1), 'total' => count($matching)];
-    }
-
-    // ---- order (0008 §4; 0009 §4, §6) --------------------------------------------------
-
-    /** @return list<string> */
-    private static function sortNames(string $sort): array
-    {
-        return array_map(static fn (string $f): string => ltrim(trim($f), '-'), explode(',', $sort));
-    }
-
-    /**
-     * @param array<string, mixed> $spec
-     * @param list<array<string, mixed>> $hits
-     * @return list<array<string, mixed>>
-     */
-    private static function sorted(array $spec, array $hits, ?string $sort): array
-    {
-        $keys = $sort !== null ? ($spec['sorts'][$sort] ?? []) : [];
-        $key = $spec['key'];
-        $copies = [];
-        foreach ($keys as $k) {
             if ($k['kind'] === 'text') {
-                foreach ($hits as $i => $h) {
-                    $copies[$k['column']][$i] = Text::sortCopy((string) ($h['row'][$k['column']] ?? ''));
-                }
+                $order['_sort.' . $k['field']] ??= $k['desc'] ? -1 : 1;
             }
+            $order[$k['field']] ??= $k['desc'] ? -1 : 1;
         }
 
-        $order = array_keys($hits);
-        usort($order, static function (int $i, int $j) use ($hits, $keys, $key, $copies): int {
-            $a = $hits[$i];
-            $b = $hits[$j];
-            foreach ($keys as $k) {
-                $c = match ($k['kind']) {
+        return $order + [$key => 1];
+    }
+
+    /** @param array<string, mixed> $p */
+    private static function offset(array $p): int
+    {
+        $pages = (int) $p['page'] - 1;
+
+        return $pages > intdiv(Rows::MAX_ROWS, (int) $p['pageSize']) ? Rows::MAX_ROWS : $pages * (int) $p['pageSize'];
+    }
+
+    // ---- the search (0009) -------------------------------------------------------------
+
+    /**
+     * @param array<string, mixed> $spec
+     * @param list<Constraint> $constraints
+     * @param array<string, mixed> $p
+     * @return array<string, mixed>
+     */
+    private static function search(array $spec, array $constraints, Collection $rows, array $p): array
+    {
+        $search = $spec['search'];
+        $key = (string) $spec['key'];
+        $facets = $spec['facets'];
+        $keys = self::sortKeys($spec, $p);
+        $near = $p['near'] ?? null;
+        $blank = trim((string) ($p['q'] ?? '')) === '';
+        $filter = self::filter($constraints, $p);
+        $counts = [];
+        foreach ($blank ? $facets : [] as $facet) {
+            $counts['facet ' . $facet] = self::facetCounts($facet, self::filter($constraints, $p, $facet));
+        }
+
+        if ($blank && $near === null) {
+            // no words and no distance: every row scores alike, so the store orders, pages and counts
+            [$page, $read] = Rows::pageBeside($rows, $filter, self::order($keys, $key), (int) $p['pageSize'], self::offset($p), ['_id' => 0], $counts);
+
+            return $page + self::facets($facets, $read);
+        }
+        $leading = array_values(array_filter($keys, static fn (array $k): bool => $k['kind'] !== 'relevance'))[0] ?? null;
+        if ($blank && ($leading['kind'] ?? null) === 'distance') {
+            [$ranked, $total, $read] = self::nearest($rows, $spec, $filter, $keys, $near, self::offset($p) + (int) $p['pageSize'], $counts);
+            $answer = ['total' => $total] + self::ranked($spec, $p, self::scored($search, $ranked, null), $keys) + self::facets($facets, $read);
+
+            return self::wholePage($rows, $key, $answer, $filter);
+        }
+
+        $words = null;
+        $hits = [];
+        if (!$blank) {
+            $stored = (new Vocabulary($rows, $key, $search))->words();
+            $words = self::queryWords($search, (string) $p['q'], $stored, $rows);
+            $hits = self::wordHits($search, $words, $stored);
+            if ($hits === null) {
+                return self::ranked($spec, $p, [], $keys, $words !== []) + ($facets === [] ? [] : ['facets' => array_fill_keys($facets, [])]);
+            }
+        }
+        $held = self::holding($search, $hits);
+        $slim = self::wordsProjection($search, $hits);
+
+        // the candidates have only what scoring, order and facets read; the rows of the page come whole afterwards
+        $read = [$key, ...array_filter(array_column($keys, 'field')), ...($near === null ? [] : $spec['geo']), ...($blank ? [] : $facets)];
+        $candidates = ['rows' => Rows::candidates($held, $filter, array_fill_keys($read, 1) + $slim)];
+        foreach ($blank ? [] : $facets as $facet) {
+            $own = self::filter($constraints, $p, $facet);
+            if ($own !== $filter) {
+                $candidates['facet ' . $facet] = Rows::candidates($held, $own, [$facet => 1] + $slim);
+            }
+        }
+        $found = Rows::together($rows, $candidates + $counts);
+        $scored = self::scored($search, $found['rows'], $words);
+        $answer = self::ranked($spec, $p, $scored, $keys, ($words ?? []) !== []) + self::facets($blank ? $facets : [], $found);
+        foreach ($blank ? [] : $facets as $facet) {
+            $of = $found['facet ' . $facet] ?? null;
+            $answer['facets'][$facet] = self::counted($of === null ? $scored : self::scored($search, $of, $words), $facet);
+        }
+
+        return self::wholePage($rows, $key, $answer, Rows::both($held, $filter));
+    }
+
+    /**
+     * The page of the scored rows in order, with the matched fields and distances beside it.
+     *
+     * @param array<string, mixed> $spec
+     * @param array<string, mixed> $p
+     * @param list<Scored> $scored
+     * @param list<array{kind: string, field: string, desc: bool}> $keys
+     * @return array<string, mixed>
+     */
+    private static function ranked(array $spec, array $p, array $scored, array $keys, bool $words = false): array
+    {
+        $near = $p['near'] ?? null;
+        if ($near !== null) {
+            [$lat, $lng] = $spec['geo'];
+            foreach ($scored as &$s) {
+                [$y, $x] = [$s['doc'][$lat] ?? null, $s['doc'][$lng] ?? null];
+                $s['distance'] = (is_int($y) || is_float($y)) && (is_int($x) || is_float($x)) ? self::distanceM($near[0], $near[1], (float) $y, (float) $x) : null;
+            }
+            unset($s);
+        }
+        $copies = [];
+        foreach ($keys as $n => $k) {
+            foreach ($k['kind'] === 'text' ? $scored : [] as $i => $s) {
+                $copies[$n][$i] = Text::sortCopy((string) ($s['doc'][$k['field']] ?? ''));
+            }
+        }
+        $order = array_keys($scored);
+        usort($order, static function (int $i, int $j) use ($scored, $keys, $copies, $spec): int {
+            [$a, $b] = [$scored[$i], $scored[$j]];
+            foreach ($keys as $n => $k) {
+                $compared = match ($k['kind']) {
                     'relevance' => $b['score'] <=> $a['score'],
-                    'distance' => $a['distance'] <=> $b['distance'],
-                    'text' => strcmp($copies[$k['column']][$i], $copies[$k['column']][$j])
-                        ?: strcmp((string) ($a['row'][$k['column']] ?? ''), (string) ($b['row'][$k['column']] ?? '')),
-                    'number' => ($a['row'][$k['column']] ?? 0) <=> ($b['row'][$k['column']] ?? 0),
-                    default => strcmp((string) ($a['row'][$k['column']] ?? ''), (string) ($b['row'][$k['column']] ?? '')),
+                    'distance' => ($a['distance'] ?? PHP_INT_MAX) <=> ($b['distance'] ?? PHP_INT_MAX),
+                    'text' => strcmp($copies[$n][$i], $copies[$n][$j]) ?: self::compared($a['doc'][$k['field']] ?? null, $b['doc'][$k['field']] ?? null),
+                    default => self::compared($a['doc'][$k['field']] ?? null, $b['doc'][$k['field']] ?? null),
                 };
-                if ($c !== 0) {
-                    return ($k['desc'] ?? false) ? -$c : $c;
+                if ($compared !== 0) {
+                    return $k['desc'] ? -$compared : $compared;
                 }
             }
 
-            return strcmp((string) ($a['row'][$key] ?? ''), (string) ($b['row'][$key] ?? ''));
+            return self::compared($a['doc'][$spec['key']], $b['doc'][$spec['key']]);
         });
+        $page = array_map(static fn (int $i): array => $scored[$i], array_slice($order, self::offset($p), (int) $p['pageSize']));
+        $answer = ['items' => array_column($page, 'doc'), 'total' => count($scored)];
+        if ($words || $near !== null) {
+            $answer['hits'] = array_map(static fn (array $s): array => ['matchedIn' => $s['matchedIn']] + ($s['distance'] === null ? [] : ['distance' => $s['distance']]), $page);
+        }
 
-        return array_map(static fn (int $i): array => $hits[$i], $order);
+        return $answer;
+    }
+
+    private static function compared(mixed $a, mixed $b): int
+    {
+        return is_string($a) || is_string($b) ? strcmp((string) $a, (string) $b) : $a <=> $b;
+    }
+
+    /**
+     * The rows of the page, read whole. A row that is gone by now, or that the filter and the words no longer let
+     * in, leaves the page with its hit; total and facets stay as scored.
+     *
+     * @param array<string, mixed> $answer
+     * @param array<string, mixed> $admits
+     * @return array<string, mixed>
+     */
+    private static function wholePage(Collection $rows, string $key, array $answer, array $admits): array
+    {
+        $keys = array_column($answer['items'], $key);
+        if ($keys === []) {
+            return $answer;
+        }
+        $whole = [];
+        foreach (Rows::aggregate($rows, Rows::candidates([$key => ['$in' => $keys]], $admits, [])) as $doc) {
+            $whole[(string) $doc[$key]] = $doc;
+        }
+        $kept = array_filter($keys, static fn (mixed $k): bool => isset($whole[(string) $k]));
+        $answer['items'] = array_map(static fn (mixed $k): array => $whole[(string) $k], array_values($kept));
+        if (isset($answer['hits'])) {
+            $answer['hits'] = array_values(array_intersect_key($answer['hits'], $kept));
+        }
+
+        return $answer;
+    }
+
+    /**
+     * The rows that can be among the first `$reach` by distance, and the count of all. The store ranks by a distance
+     * within a meter of ours, so two meters more are read and ranked here.
+     *
+     * @param array<string, mixed> $spec
+     * @param array<string, mixed> $filter
+     * @param list<array{kind: string, field: string, desc: bool}> $keys
+     * @param array{0: float, 1: float} $near
+     * @param array<string, list<array<string, mixed>>> $counts read beside the rows
+     * @return array{0: list<array<string, mixed>>, 1: int, 2: array<string, list<array<string, mixed>>>}
+     */
+    private static function nearest(Collection $rows, array $spec, array $filter, array $keys, array $near, int $reach, array $counts): array
+    {
+        [$lat, $lng] = $spec['geo'];
+        $isPoint = ['$and' => [['$isNumber' => '$' . $lat], ['$isNumber' => '$' . $lng]]];
+        $measure = ['$addFields' => ['_reach' => ['$cond' => [$isPoint, self::storeDistance($near, $lat, $lng), self::NO_POINT]]]];
+        $slim = ['_id' => 0] + array_fill_keys([(string) $spec['key'], $lat, $lng, '_reach', ...array_filter(array_column($keys, 'field'))], 1);
+        $match = ['$match' => (object) $filter];
+        $reach = min($reach, Rows::MAX_ROWS);
+        $counted = [];
+        for ($limit = $reach + 32; ; $limit *= 2) {
+            // the ranked rows and the count from one read, so a row projected meanwhile is in both or neither
+            if ($limit > self::ONE_DOCUMENT_ROWS) {
+                // every row has the count, since a list of this length does not fit into one document
+                $count = ['$count' => (object) [], 'window' => ['documents' => ['unbounded', 'unbounded']]];
+                $read = Rows::together($rows, ['near' => [
+                    $match,
+                    $measure,
+                    ['$project' => $slim],
+                    ['$setWindowFields' => ['sortBy' => ['_reach' => 1], 'output' => ['_total' => $count]]],
+                    ['$limit' => $limit],
+                ]] + $counts);
+                $ranked = $read['near'];
+                $total = (int) ($ranked[0]['_total'] ?? 0);
+            } else {
+                $read = Rows::together($rows, ['near' => [$match, ['$facet' => [
+                    'items' => [$measure, ['$sort' => ['_reach' => 1]], ['$limit' => $limit], ['$project' => $slim]],
+                    'total' => [['$count' => 'n']],
+                ]], Rows::EACH_ITEM]] + $counts);
+                ['items' => $ranked, 'total' => $total] = Rows::pageIn($read['near']);
+            }
+            $counted += $read;
+            $counts = [];
+            $cut = count($ranked) >= $reach ? $ranked[$reach - 1]['_reach'] + 2 : INF;
+            if (count($ranked) < $limit || $ranked[$limit - 1]['_reach'] > $cut) {
+                return [array_values(array_filter($ranked, static fn (array $r): bool => $r['_reach'] <= $cut)), $total, $counted];
+            }
+        }
+    }
+
+    /**
+     * The haversine distance in meters as a store expression, unrounded, for ranking candidates only.
+     *
+     * @param array{0: float, 1: float} $near
+     * @return array<string, mixed>
+     */
+    private static function storeDistance(array $near, string $lat, string $lng): array
+    {
+        $rad = M_PI / 180;
+        $half = static fn (string $field, float $at): array => ['$sin' => ['$divide' => [['$multiply' => [['$subtract' => ['$' . $field, $at]], $rad]], 2]]];
+        $a = ['$add' => [
+            ['$pow' => [$half($lat, $near[0]), 2]],
+            ['$multiply' => [cos($near[0] * $rad), ['$cos' => ['$multiply' => ['$' . $lat, $rad]]], ['$pow' => [$half($lng, $near[1]), 2]]]],
+        ]];
+
+        return ['$multiply' => [2 * self::EARTH_RADIUS, ['$asin' => ['$sqrt' => ['$min' => [1, $a]]]]]];
+    }
+
+    /** The haversine distance in whole meters. */
+    public static function distanceM(float $lat1, float $lng1, float $lat2, float $lng2): int
+    {
+        $phi1 = deg2rad($lat1);
+        $phi2 = deg2rad($lat2);
+        $a = sin(($phi2 - $phi1) / 2) ** 2 + cos($phi1) * cos($phi2) * sin(deg2rad($lng2 - $lng1) / 2) ** 2;
+
+        return (int) floor(2 * self::EARTH_RADIUS * asin(sqrt(min(1.0, $a))) + 0.5);
     }
 
     // ---- facets (0009 §5) ----------------------------------------------------------------
 
     /**
-     * @param array<string, string> $facets field => row key
-     * @param list<array{name: string, params: list<string>, fields: list<string>, test: \Closure}> $applied
-     * @param list<array<string, mixed>> $scored the rows that match q
-     * @param array<string, mixed> $p
-     * @return array<string, list<array{value: mixed, count: int}>>
+     * Per facet value the rows the filter lets in; a row counts a value once.
+     *
+     * @param array<string, mixed> $filter
+     * @return list<array<string, mixed>>
      */
-    private static function facets(array $facets, array $applied, array $scored, array $p): array
+    private static function facetCounts(string $facet, array $filter): array
     {
-        $out = [];
-        foreach ($facets as $field => $column) {
-            $others = array_values(array_filter($applied, static fn (array $c): bool => !in_array($field, $c['fields'], true)));
-            $counts = [];
-            foreach ($scored as $hit) {
-                if (!self::passes($others, $hit['row'], $p)) {
-                    continue;
-                }
-                foreach (self::facetValues($hit['row'][$column] ?? null) as $v) {
-                    $counts[$v] = ($counts[$v] ?? 0) + 1;
-                }
-            }
-            $out[$field] = self::facetList($counts);
-        }
+        $field = '$' . $facet;
+        $isText = static fn (string $value): array => ['$eq' => [['$type' => $value], 'string']];
 
-        return $out;
+        return [
+            ['$match' => (object) $filter],
+            ['$project' => ['_id' => 0, 'v' => ['$cond' => [
+                ['$isArray' => $field],
+                ['$setUnion' => [['$filter' => ['input' => $field, 'cond' => $isText('$$this')]]]],
+                ['$cond' => [$isText($field), [$field], []]],
+            ]]]],
+            ['$unwind' => '$v'],
+            ['$group' => ['_id' => '$v', 'count' => ['$sum' => 1]]],
+        ];
     }
 
     /**
-     * The values a row counts for under a facet: a facet is a string or a list of strings (0009 E4),
-     * so anything else in the stored value counts for nothing, and a value counts once per row.
-     *
-     * @return list<string>
+     * @param list<string> $facets
+     * @param array<string, list<array<string, mixed>>> $read
+     * @return array{facets?: array<string, list<array{value: string, count: int}>>}
      */
-    private static function facetValues(mixed $value): array
+    private static function facets(array $facets, array $read): array
     {
-        return array_values(array_unique(array_filter(is_array($value) ? $value : [$value], is_string(...))));
+        $out = [];
+        foreach ($facets as $facet) {
+            $out[$facet] = self::facetList(array_map(intval(...), array_column($read['facet ' . $facet], 'count', '_id')));
+        }
+
+        return $out === [] ? [] : ['facets' => $out];
+    }
+
+    /**
+     * @param list<Scored> $scored
+     * @return list<array{value: string, count: int}>
+     */
+    private static function counted(array $scored, string $facet): array
+    {
+        $counts = [];
+        foreach ($scored as $s) {
+            $value = $s['doc'][$facet] ?? null;
+            foreach (array_unique(array_filter(is_array($value) ? $value : [$value], is_string(...))) as $text) {
+                $counts[$text] = ($counts[$text] ?? 0) + 1;
+            }
+        }
+
+        return self::facetList($counts);
     }
 
     /**
      * @param array<array-key, int> $counts
-     * @return list<array{value: string, count: int}> most rows first, then by the value's bytes
+     * @return list<array{value: string, count: int}>
      */
     private static function facetList(array $counts): array
     {
-        $values = array_map('strval', array_keys($counts));
-        usort($values, static fn (string $a, string $b): int => ($counts[$b] <=> $counts[$a]) ?: strcmp($a, $b));
+        $list = array_map(static fn (int|string $value, int $count): array => ['value' => (string) $value, 'count' => $count], array_keys($counts), $counts);
+        usort($list, static fn (array $a, array $b): int => $b['count'] <=> $a['count'] ?: strcmp($a['value'], $b['value']));
 
-        return array_map(static fn (string $v): array => ['value' => $v, 'count' => $counts[$v]], $values);
-    }
-
-    /**
-     * A search without words over a store that answers every applied constraint exactly: the store
-     * pages (or hands out the positions to rank by distance) and counts the facets itself. Null
-     * when a constraint has no exact store form or the order has none.
-     *
-     * @param array<string, mixed> $spec
-     * @param list<array<string, mixed>> $applied
-     * @param array<string, mixed> $p
-     * @return array<string, mixed>|null
-     */
-    private static function wordless(array $spec, array $applied, SlimSource $source, array $p): ?array
-    {
-        $exact = [];
-        foreach ($applied as $constraint) {
-            $filter = $constraint['filter'] ?? null;
-            if ($filter === null || ($filter['exact'] ?? false) !== true || !array_key_exists($filter['param'], $p)) {
-                return null;
-            }
-            $exact[] = ['constraint' => $constraint, 'filter' => ['op' => $filter['op'], 'column' => $filter['column'], 'value' => $p[$filter['param']]]];
-        }
-        $all = array_column($exact, 'filter');
-        $sort = isset($p['sort']) ? (string) $p['sort'] : null;
-        $size = (int) $p['pageSize'];
-        $skip = (int) $p['page'] - 1;
-        $offset = $skip > intdiv(PHP_INT_MAX, $size) ? PHP_INT_MAX : $skip * $size;
-
-        if (!isset($p['near'])) {
-            $order = $spec['storeSorts'][$sort ?? ''] ?? null;
-            if ($order === null || !$source instanceof PageSource) {
-                return null;
-            }
-            $body = $source->page($all, $order, $size, $offset);
-            $page = null;
-        } else {
-            $key = (string) $spec['key'];
-            $columns = [$key, $spec['geo']['lat'], $spec['geo']['lng']];
-            foreach ($sort !== null ? ($spec['sorts'][$sort] ?? []) : [] as $k) {
-                if (isset($k['column'])) {
-                    $columns[] = (string) $k['column'];
-                }
-            }
-            $columns = array_values(array_unique($columns));
-            $leading = $sort !== null ? ($spec['sorts'][$sort][0] ?? null) : null;
-            if (($leading['kind'] ?? null) === 'distance' && !($leading['desc'] ?? false)) {
-                // only rows that can reach the page leave the store, ranked here as before
-                $near = $source->nearest($columns, $all, $spec['geo'], $p['near'][0], $p['near'][1], $offset > PHP_INT_MAX - $size ? PHP_INT_MAX : $offset + $size);
-                [$rows, $total] = [$near['rows'], $near['total']];
-            } else {
-                $rows = array_map(static fn (SlimCandidate $c): array => $c->row, $source->slim($columns, $all, null, []));
-                $total = count($rows);
-            }
-            $hits = [];
-            foreach ($rows as $row) {
-                $hits[] = ['row' => $row, 'score' => 0.0, 'matchedIn' => [], 'distance' => self::distanceM($spec['geo'], $p['near'], $row)];
-            }
-            $ranked = self::sorted($spec, $hits, $sort);
-            $page = self::wholePage($source, $key, array_slice($ranked, $offset, $size), static fn (array $row): bool => self::passes($applied, $row, $p));
-            $body = ['items' => array_map(static fn (array $h): array => $h['row'], $page), 'total' => $total];
-        }
-
-        if (($spec['facets'] ?? []) !== []) {
-            $asked = [];
-            foreach ($spec['facets'] as $field => $column) {
-                $asked[(string) $column] = array_values(array_column(array_filter($exact, static fn (array $e): bool => !in_array($field, $e['constraint']['fields'], true)), 'filter'));
-            }
-            $counts = $source->facetCounts($asked);
-            $body['facets'] = [];
-            foreach ($spec['facets'] as $field => $column) {
-                $body['facets'][$field] = self::facetList($counts[(string) $column] ?? []);
-            }
-        }
-        if ($page !== null) {
-            $body['hits'] = array_map(static fn (array $h): array => ['matchedIn' => [], 'distance' => $h['distance']], $page);
-        }
-
-        return $body;
-    }
-
-    // ---- distance (0009 §6) --------------------------------------------------------------
-
-    /**
-     * @param array{lat: string, lng: string} $geo
-     * @param array{0: float, 1: float} $near
-     * @param array<string, mixed> $row
-     */
-    private static function distanceM(array $geo, array $near, array $row): int
-    {
-        $phi1 = deg2rad($near[0]);
-        $phi2 = deg2rad((float) ($row[$geo['lat']] ?? 0));
-        $dPhi = $phi2 - $phi1;
-        $dLambda = deg2rad((float) ($row[$geo['lng']] ?? 0) - $near[1]);
-        $a = sin($dPhi / 2) ** 2 + cos($phi1) * cos($phi2) * sin($dLambda / 2) ** 2;
-        $d = 2 * self::EARTH_RADIUS * asin(sqrt(min(1.0, $a)));
-
-        return (int) floor($d + 0.5);
+        return $list;
     }
 
     // ---- words (0009 §1 to §4) -------------------------------------------------------------
 
     /**
-     * @param array<string, list<string>> $synonyms
-     * @return array<string, list<string>>
+     * The fields the store keeps beside a row: the sort copies, and the words of each search field.
+     *
+     * @param array<string, mixed> $row
+     * @param list<string> $sorted
+     * @param array<string, mixed>|null $search
+     * @return array<string, mixed>
      */
-    private static function stemmedSynonyms(array $synonyms): array
+    public static function reindex(array $row, array $sorted, ?array $search): array
     {
         $out = [];
-        foreach ($synonyms as $word => $others) {
-            foreach ($others as $other) {
-                $out[Text::stem((string) $word)][] = Text::stem($other);
-            }
+        foreach ($sorted as $field) {
+            $out['_sort'][$field] = Text::sortCopy((string) ($row[$field] ?? ''));
+        }
+        foreach ($search['fields'] ?? [] as $field) {
+            $value = $row[$field['field']] ?? [];
+            $texts = array_map(static fn (mixed $v): string => (string) $v, is_array($value) ? $value : [$value]);
+            $out['_words'][$field['field']] = self::stored($search, $texts, Text::words(...));
+            $out['_second'][$field['field']] = $search['second'] ? self::stored($search, $texts, Text::secondWords(...)) : [];
         }
 
         return $out;
     }
 
     /**
-     * Each query word once, stemmed when the read model stems.
-     *
      * @param array<string, mixed> $search
+     * @param list<string> $texts
+     * @param \Closure(string): list<string> $words
      * @return list<string>
      */
-    private static function queryWords(array $search, string $q): array
+    private static function stored(array $search, array $texts, \Closure $words): array
+    {
+        return self::stemmed($search, array_merge([], ...array_map($words, $texts)));
+    }
+
+    /**
+     * @param array<string, mixed> $search
+     * @param list<string> $words
+     * @return list<string> each once
+     */
+    private static function stemmed(array $search, array $words): array
+    {
+        return array_values(array_unique($search['stemming'] ? array_map(Text::stem(...), $words) : $words));
+    }
+
+    /**
+     * The words of the visitor, each once, after stemming, synonyms and prefix cutting.
+     *
+     * @param array<string, mixed> $search
+     * @param list<string> $stored
+     * @return list<QueryWord>
+     */
+    private static function queryWords(array $search, string $q, array $stored, Collection $rows): array
+    {
+        $synonyms = [];
+        foreach ($search['synonyms'] as $word => $others) {
+            [$left] = self::stemmed($search, [(string) $word]);
+            foreach ($others as $other) {
+                [$right] = self::stemmed($search, [$other]);
+                $synonyms[$left][$right] = true;
+                $synonyms[$right][$left] = true;
+            }
+        }
+        $known = $search['branches'] === null ? [] : array_fill_keys($stored, true);
+        $branch = null;
+        $out = [];
+        foreach (self::stemmed($search, Text::words($q)) as $word) {
+            $factor = 1.0;
+            if ($search['branches'] !== null && !isset($known[$word])) {
+                $branch ??= self::branchWords($search, $rows);
+                foreach (self::PREFIX_CUTS as $prefix) {
+                    if (str_starts_with($word, $prefix) && isset($branch[substr($word, strlen($prefix))])) {
+                        [$word, $factor] = [substr($word, strlen($prefix)), 0.5];
+                        break;
+                    }
+                }
+            }
+            $out[] = ['word' => $word, 'synonyms' => array_map('strval', array_keys($synonyms[$word] ?? [])), 'factor' => $factor];
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param array<string, mixed> $search
+     * @return array<array-key, true>
+     */
+    private static function branchWords(array $search, Collection $rows): array
     {
         $words = [];
-        foreach (Text::words($q) as $word) {
-            $word = ($search['stemming'] ?? false) ? Text::stem($word) : $word;
-            if (!in_array($word, $words, true)) {
-                $words[] = $word;
+        foreach ($search['branches'] as $field) {
+            foreach (Rows::distinct($rows, $field) as $text) {
+                $words += array_fill_keys(self::stemmed($search, Text::words($text)), true);
             }
         }
 
@@ -647,229 +678,64 @@ final class QueryEngine
     }
 
     /**
-     * The rows that can match the query words, and the vocabulary that prefix cutting consults. A
-     * search store narrows them itself: per word the stored words it matches, then the rows holding one.
-     *
-     * @param array<string, mixed>|null $search
-     * @param list<string>|null $words
-     * @param list<array<string, mixed>>|RowSource $source
-     * @param list<array{op: string, column: string, value: mixed}> $filters
-     * @return array{0: list<array<string, mixed>>, 1: array{all: array<string, true>, branch: array<string, true>}|null}
-     */
-    private static function candidates(?array $search, ?array $words, array|RowSource $source, array $filters = []): array
-    {
-        $rows = static fn (): array => is_array($source) ? $source : ($filters === [] ? $source->all() : $source->matching($filters));
-        if ($search === null || $words === null) {
-            return [$rows(), null];
-        }
-        if (!$source instanceof SearchSource) {
-            $all = $rows();
-
-            return [$all, self::index($search, $all)];
-        }
-
-        $index = self::storeIndex($search, $source);
-        $any = self::wordHits($search, $index, $words);
-
-        return [$any === null || $any === [] ? [] : $source->withWords($any, $filters), $index];
-    }
-
-    /**
-     * The slim candidates of a search store: the same rows `candidates` reads, with only the columns
-     * the engine reads and, per search field, the stored words some query word can match.
+     * Per query word the stored words that earn it anything; null when one of them earns nothing.
      *
      * @param array<string, mixed> $search
-     * @param list<string>|null $words
-     * @param list<array{op: string, column: string, value: mixed}> $filters
-     * @param list<string> $columns
-     * @return array{0: list<SlimCandidate>, 1: array{all: array<string, true>, branch: array<string, true>}|null}
-     */
-    private static function slimCandidates(array $search, ?array $words, SlimSource $source, array $filters, array $columns): array
-    {
-        if ($words === null) {
-            return [$source->slim($columns, $filters, null, []), null];
-        }
-        $index = self::storeIndex($search, $source);
-        $any = self::wordHits($search, $index, $words);
-        if ($any === null || $any === []) {
-            return [[], $index];
-        }
-
-        return [$source->slim($columns, $filters, $any, array_values(array_unique(array_merge(...$any)))), $index];
-    }
-
-    /**
-     * @param array<string, mixed> $search
-     * @return array{all: array<string, true>, branch: array<string, true>}
-     */
-    private static function storeIndex(array $search, SearchSource $source): array
-    {
-        return [
-            'all' => array_fill_keys($source->vocabulary(false), true),
-            'branch' => ($search['branches'] ?? null) !== null ? array_fill_keys($source->vocabulary(true), true) : [],
-        ];
-    }
-
-    /**
-     * Per query word the stored words that earn it anything, or null when one of them earns nothing.
-     *
-     * @param array<string, mixed> $search
-     * @param array{all: array<string, true>, branch: array<string, true>} $index
-     * @param list<string> $words
+     * @param list<QueryWord> $words
+     * @param list<string> $stored
      * @return list<list<string>>|null
      */
-    private static function wordHits(array $search, array $index, array $words): ?array
+    private static function wordHits(array $search, array $words, array $stored): ?array
     {
-        $any = [];
+        $out = [];
         foreach ($words as $word) {
-            $targets = self::targets($search, $index, $word);
-            $hits = [];
-            foreach (array_keys($index['all']) as $stored) {
-                $stored = (string) $stored;
-                foreach ($targets as [$target, , $fuzzy]) {
-                    if (self::kind($search, $target, $stored, $fuzzy) > 0) {
-                        $hits[] = $stored;
-                        break;
-                    }
-                }
-            }
+            $hits = array_values(array_filter($stored, static fn (string $s): bool => self::factor($search, $word, $s) > 0));
             if ($hits === []) {
                 return null;
             }
-            $any[] = $hits;
+            $out[] = $hits;
         }
 
-        return $any;
+        return $out === [] ? null : $out;
     }
 
     /**
-     * The page's whole rows, read by key once the slim candidates are ranked. A row that is gone by now,
-     * or was changed so it no longer matches, is left out; the total and the facets stay as they were scored.
-     *
-     * @param list<array<string, mixed>> $page
-     * @param \Closure(array<string, mixed>): bool $matches whether a whole row still passes the filters and the words
-     * @return list<array<string, mixed>>
-     */
-    private static function wholePage(SlimSource $source, string $key, array $page, \Closure $matches): array
-    {
-        if ($page === []) {
-            return [];
-        }
-        $rows = $source->byKeys(array_map(static fn (array $h): string => (string) $h['row'][$key], $page));
-        $out = [];
-        foreach ($page as $hit) {
-            $row = $rows[(string) $hit['row'][$key]] ?? null;
-            if ($row !== null && $matches($row)) {
-                $hit['row'] = $row;
-                $out[] = $hit;
-            }
-        }
-
-        return $out;
-    }
-
-    /**
-     * The search columns a store keeps beside one row (1001 M14): its words, the first spellings of its
-     * branch fields, and per search field the first and the second spellings, for slim candidates.
-     *
-     * @param array<string, mixed> $search the `search` entry of a query's spec
-     * @param array<string, mixed> $row
-     * @return array{_words: list<string>, _branch: list<string>, _wf: array<string, list<string>>, _ws: array<string, list<string>>}
-     */
-    public static function reindex(array $search, array $row): array
-    {
-        $words = self::rowWords($search, $row);
-
-        return [
-            '_words' => $words['words'],
-            '_branch' => $words['branch'],
-            '_wf' => array_map(static fn (array $f): array => $f[0], $words['fields']),
-            '_ws' => array_map(static fn (array $f): array => $f[1], $words['fields']),
-        ];
-    }
-
-    /**
-     * The words a store keeps for one row: every stored word of the search fields, and the
-     * first spellings of the branch fields. A `SearchSource` filters and builds its vocabulary on them.
-     *
-     * @param array<string, mixed> $search the `search` entry of a query's spec
-     * @param array<string, mixed> $row
-     * @return array{words: list<string>, branch: list<string>, fields: array<string, array{0: list<string>, 1: list<string>}>}
-     */
-    public static function rowWords(array $search, array $row): array
-    {
-        $words = [];
-        $fields = [];
-        foreach ($search['fields'] as $field) {
-            $spellings = [[], []];
-            foreach (self::stored($search, $row[$field['column']] ?? null) as [$word, $second]) {
-                $words[$word] = true;
-                $spellings[(int) $second][$word] = true;
-            }
-            $fields[$field['column']] = [array_map('strval', array_keys($spellings[0])), array_map('strval', array_keys($spellings[1]))];
-        }
-        $branch = [];
-        foreach (array_values($search['branches'] ?? []) as $column) {
-            foreach (self::stored($search, $row[$column] ?? null) as [$word, $second]) {
-                if (!$second) {
-                    $branch[$word] = true;
-                }
-            }
-        }
-
-        return [
-            'words' => array_map('strval', array_keys($words)),
-            'branch' => array_map('strval', array_keys($branch)),
-            'fields' => $fields,
-        ];
-    }
-
-    /**
-     * The vocabulary of all search fields and of the branch fields, which prefix cutting consults.
+     * The rows that hold a hit of every query word: exactly those scoring lets in.
      *
      * @param array<string, mixed> $search
-     * @param list<array<string, mixed>> $rows
-     * @return array{all: array<string, true>, branch: array<string, true>}
+     * @param list<list<string>> $hits
+     * @return array<string, mixed>
      */
-    private static function index(array $search, array $rows): array
+    private static function holding(array $search, array $hits): array
     {
-        $index = ['all' => [], 'branch' => []];
-        $branchColumns = array_values($search['branches'] ?? []);
-        foreach ($rows as $row) {
+        $filter = [];
+        foreach ($hits as $words) {
+            $any = [];
             foreach ($search['fields'] as $field) {
-                foreach (self::stored($search, $row[$field['column']] ?? null) as [$word]) {
-                    $index['all'][$word] = true;
-                }
+                $any[] = ['_words.' . $field['field'] => ['$in' => $words]];
+                $any[] = ['_second.' . $field['field'] => ['$in' => $words]];
             }
-            foreach ($branchColumns as $column) {
-                foreach (self::stored($search, $row[$column] ?? null) as [$word, $second]) {
-                    if (!$second) {
-                        $index['branch'][$word] = true;
-                    }
-                }
-            }
+            $filter = Rows::both($filter, ['$or' => $any]);
         }
 
-        return $index;
+        return $filter;
     }
 
     /**
-     * The stored words of one field value: each word, and its second spelling flagged true.
+     * Only the stored words that earn a query word anything leave the store.
      *
      * @param array<string, mixed> $search
-     * @return list<array{0: string, 1: bool}>
+     * @param list<list<string>> $hits
+     * @return array<string, mixed>
      */
-    private static function stored(array $search, mixed $value): array
+    private static function wordsProjection(array $search, array $hits): array
     {
-        $texts = is_array($value) ? $value : ($value === null ? [] : [$value]);
+        $wanted = array_values(array_unique(array_merge([], ...$hits)));
         $out = [];
-        foreach ($texts as $text) {
-            foreach (Text::storedWords((string) $text, (bool) ($search['second'] ?? true)) as [$word, $second]) {
-                $stem = ($search['stemming'] ?? false) ? Text::stem(...) : static fn (string $w): string => $w;
-                $out[] = [$stem($word), false];
-                if ($second !== null) {
-                    $out[] = [$stem($second), true];
-                }
+        foreach ($wanted === [] ? [] : $search['fields'] as $field) {
+            foreach (['_words', '_second'] as $part) {
+                $path = '$' . $part . '.' . $field['field'];
+                $out[$part][$field['field']] = ['$filter' => ['input' => ['$ifNull' => [$path, []]], 'cond' => ['$in' => ['$$this', $wanted]]]];
             }
         }
 
@@ -877,157 +743,79 @@ final class QueryEngine
     }
 
     /**
-     * The row's score and the fields a word matched in, or null when a query word matches nothing.
+     * The rows in which every query word matches, with their scores; without words every row with 0.
      *
      * @param array<string, mixed> $search
-     * @param array<string, mixed> $index
-     * @param array<string, list<array{0: string, 1: bool}>> $stored the row's stored words per search field
-     * @param list<string> $words
-     * @return array{score: float, matchedIn: list<string>}|null
+     * @param list<array<string, mixed>> $docs
+     * @param list<QueryWord>|null $words
+     * @return list<Scored>
      */
-    private static function match(array $search, array $index, array $stored, array $words): ?array
-    {
-        if ($words === []) {
-            return null;
-        }
-        $score = 0.0;
-        $matched = [];
-        foreach ($words as $word) {
-            $candidates = self::targets($search, $index, $word);
-            $best = 0.0;
-            foreach ($search['fields'] as $field) {
-                $points = 0.0;
-                foreach ($candidates as [$candidate, $factor, $fuzzy]) {
-                    foreach ($stored[$field['field']] as [$storedWord, $second]) {
-                        $kind = self::kind($search, $candidate, $storedWord, $fuzzy);
-                        if ($kind > 0) {
-                            $points = max($points, $field['weight'] * $kind * $factor * ($second ? 0.5 : 1.0));
-                        }
-                    }
-                }
-                if ($points > 0) {
-                    $best = max($best, $points);
-                    if (!in_array($field['field'], $matched, true)) {
-                        $matched[] = $field['field'];
-                    }
-                }
-            }
-            if ($best === 0.0) {
-                return null;
-            }
-            $score += $best;
-        }
-
-        $order = array_map(static fn (array $f): string => $f['field'], $search['fields']);
-
-        return ['score' => $score, 'matchedIn' => array_values(array_intersect($order, $matched))];
-    }
-
-    /**
-     * What one query word looks for: itself, its synonyms (exact only) or, cut, a branch word.
-     *
-     * @param array<string, mixed> $search
-     * @param array<string, mixed> $index
-     * @return list<array{0: string, 1: float, 2: bool}> word, factor, whether prefix and typos count
-     */
-    private static function targets(array $search, array $index, string $word): array
-    {
-        $candidates = [[$word, 1.0, true]];
-        foreach ($search['synonyms'][$word] ?? [] as $synonym) {
-            $candidates[] = [(string) $synonym, 1.0, false];
-        }
-        // a word that no row stores may lose one verb prefix when the rest is a branch word
-        if (($search['branches'] ?? null) !== null && !isset($index['all'][$word])) {
-            foreach (self::PREFIX_CUTS as $cut) {
-                $rest = substr($word, strlen($cut));
-                if (str_starts_with($word, $cut) && $rest !== '' && isset($index['branch'][$rest])) {
-                    return [[$rest, 0.5, true]];
-                }
-            }
-        }
-
-        return $candidates;
-    }
-
-    /**
-     * @param array<string, mixed> $search
-     * @param array<string, mixed> $row
-     * @return array<string, list<array{0: string, 1: bool}>>
-     */
-    private static function storedFor(array $search, array $row): array
+    private static function scored(array $search, array $docs, ?array $words): array
     {
         $out = [];
-        foreach ($search['fields'] as $field) {
-            $out[$field['field']] = self::stored($search, $row[$field['column']] ?? null);
+        foreach ($docs as $doc) {
+            $score = 0.0;
+            $matched = [];
+            foreach ($words ?? [] as $word) {
+                $best = 0.0;
+                foreach ($search['fields'] as $field) {
+                    $here = 0.0;
+                    foreach (((array) ($doc['_words'] ?? []))[$field['field']] ?? [] as $stored) {
+                        $here = max($here, self::factor($search, $word, (string) $stored));
+                    }
+                    foreach (((array) ($doc['_second'] ?? []))[$field['field']] ?? [] as $stored) {
+                        $here = max($here, self::factor($search, $word, (string) $stored) / 2);
+                    }
+                    if ($here > 0) {
+                        $matched[$field['field']] = true;
+                    }
+                    $best = max($best, $here * $field['weight'] * $word['factor']);
+                }
+                if ($best === 0.0) {
+                    continue 2;
+                }
+                $score += $best;
+            }
+            $matchedIn = array_values(array_filter(array_column($search['fields'], 'field'), static fn (string $f): bool => isset($matched[$f])));
+            $out[] = ['doc' => $doc, 'score' => $score, 'matchedIn' => $matchedIn, 'distance' => null];
         }
 
         return $out;
     }
 
     /**
-     * The stored words a slim candidate brought along, per field: first spellings, then second ones.
+     * What a stored word earns for a query word: 1 for the word or a synonym, 1/2 for its start, 1/4 for a typo.
      *
      * @param array<string, mixed> $search
-     * @param array<string, array{0: list<string>, 1: list<string>}> $fields by search column
-     * @return array<string, list<array{0: string, 1: bool}>>
+     * @param QueryWord $word
      */
-    private static function storedOf(array $search, array $fields): array
+    private static function factor(array $search, array $word, string $stored): float
     {
-        $out = [];
-        foreach ($search['fields'] as $field) {
-            $pairs = [];
-            foreach ([false, true] as $second) {
-                foreach ($fields[$field['column']][(int) $second] ?? [] as $word) {
-                    $pairs[] = [(string) $word, $second];
-                }
-            }
-            $out[$field['field']] = $pairs;
-        }
-
-        return $out;
-    }
-
-    /**
-     * The share of the weight one stored word gives: 1 exact, 1/2 prefix, 1/4 typo, 0 none.
-     *
-     * @param array<string, mixed> $search
-     */
-    private static function kind(array $search, string $word, string $stored, bool $fuzzy): float
-    {
-        if ($word === $stored) {
+        if ($stored === $word['word'] || in_array($stored, $word['synonyms'], true)) {
             return 1.0;
         }
-        if (!$fuzzy) {
-            return 0.0;
-        }
-        // a factor depends only on the config and the two words, and both kinds of words recur across requests
-        $key = ($search['prefix'] ?? '-') . '/' . implode(',', $search['typos'] ?? []) . "\0" . $word . "\0" . $stored;
-        if (isset(self::$factors[$key])) {
-            return self::$factors[$key];
+        $memo = $search['memo'] . $word['word'] . "\0" . $stored;
+        if (isset(self::$factors[$memo])) {
+            return self::$factors[$memo];
         }
         if (count(self::$factors) >= self::FACTOR_LIMIT) {
             self::$factors = [];
         }
 
-        return self::$factors[$key] = self::freshKind($search, $word, $stored);
+        return self::$factors[$memo] = self::matchFactor($search, $word['word'], $stored);
     }
 
     /** @param array<string, mixed> $search */
-    private static function freshKind(array $search, string $word, string $stored): float
+    private static function matchFactor(array $search, string $word, string $stored): float
     {
         $length = Text::length($word);
-        $prefix = $search['prefix'] ?? null;
-        if ($prefix !== null && $length >= $prefix && str_starts_with($stored, $word)) {
+        if ($search['prefix'] !== null && $length >= $search['prefix'] && str_starts_with($stored, $word)) {
             return 0.5;
         }
-        $typos = $search['typos'] ?? null;
-        if ($typos !== null && $length >= $typos[0]) {
-            $allowed = $length >= $typos[1] ? 2 : 1;
-            if (abs(Text::length($stored) - $length) <= $allowed && Text::within($word, $stored, $allowed)) {
-                return 0.25;
-            }
+        if ($search['typos'] === null || $length < $search['typos'][0]) {
+            return 0.0;
         }
 
-        return 0.0;
+        return Text::within($word, $stored, $length >= $search['typos'][1] ? 2 : 1) ? 0.25 : 0.0;
     }
 }

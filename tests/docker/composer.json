@@ -1,0 +1,30 @@
+{
+    "name": "esdm2symfony/test-apps",
+    "description": "The packages of the generated apps of both targets.",
+    "type": "project",
+    "require": {
+        "amphp/postgres": "^2.2",
+        "mongodb/mongodb": "^2.0",
+        "nyholm/psr7": "^1.8",
+        "open-telemetry/api": "^1.13",
+        "open-telemetry/exporter-otlp": "^1.6",
+        "open-telemetry/sdk": "^1.18",
+        "phpunit/phpunit": "^11.0",
+        "symfony/console": "^7.0",
+        "symfony/dotenv": "^7.0",
+        "symfony/framework-bundle": "^7.0",
+        "symfony/http-client": "^7.0",
+        "symfony/runtime": "^7.4",
+        "symfony/uid": "^7.0",
+        "symfony/yaml": "^7.0",
+        "thenativeweb/eventsourcingdb": "^1.6"
+    },
+    "config": {
+        "allow-plugins": {
+            "php-http/discovery": true,
+            "symfony/runtime": true,
+            "tbachert/spi": true
+        },
+        "sort-packages": true
+    }
+}

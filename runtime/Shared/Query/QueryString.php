@@ -16,10 +16,16 @@ final class QueryString
                 continue;
             }
             $at = strpos($pair, '=');
-            $key = urldecode($at === false ? $pair : substr($pair, 0, $at));
-            $out[$key][] = $at === false ? '' : urldecode(substr($pair, $at + 1));
+            $key = self::text($at === false ? $pair : substr($pair, 0, $at));
+            $out[$key][] = $at === false ? '' : self::text(substr($pair, $at + 1));
         }
 
         return $out;
+    }
+
+    /** Bytes that are no UTF-8 become a replacement character, since neither JSON nor the read store takes them. */
+    private static function text(string $encoded): string
+    {
+        return mb_scrub(urldecode($encoded), 'UTF-8');
     }
 }

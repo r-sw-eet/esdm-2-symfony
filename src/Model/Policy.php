@@ -4,25 +4,22 @@ declare(strict_types=1);
 
 namespace Esdm\Generator\Model;
 
-/**
- * An ESDM `policy`: a stateless reaction that emits a command when an event
- * occurs — the cross-aggregate, often cross-context glue of an event-driven
- * system. Modeled here as a single handled event → single emitted command
- * (the common case); both ends reference core documents by name.
- */
+/** An ESDM `policy`: a stateless reaction that sends its commands for each event it handles (0005). */
 final class Policy
 {
+    /**
+     * @param list<EventRef> $handles
+     * @param list<CommandRef> $emits
+     * @param string $mapping the text of the mapping (0005), from the config or the annotation; empty = the default convention
+     * @param list<NamedRule> $constraints
+     */
     public function __construct(
         public readonly string $name,
         public readonly string $domain,
-        public readonly string $handleContext,
-        public readonly string $handleAggregate,
-        public readonly string $handleEvent,
-        public readonly string $emitContext,
-        public readonly string $emitAggregate,
-        public readonly string $emitCommand,
-        /** Raw `esdm-extensions.io/mapping` (proposal 0005); empty = the default convention. */
+        public readonly array $handles,
+        public readonly array $emits,
         public readonly string $mapping = '',
+        public readonly array $constraints = [],
     ) {
     }
 }

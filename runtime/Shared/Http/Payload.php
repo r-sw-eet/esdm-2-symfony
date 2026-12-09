@@ -4,92 +4,99 @@ declare(strict_types=1);
 
 namespace App\Shared\Http;
 
+use App\Shared\Errors;
 use App\Shared\EventStore\EventSchema;
+use App\Shared\EventStore\Json;
 
-/**
- * The body of a command request: a JSON object whose fields fit the command's JSON types.
- * Anything else is refused with 400 before the command is built.
- */
-final class Payload
+/** The body of a command request, read once and judged against the input schema of the command. */
+final readonly class Payload
 {
-    /** @return array<string, mixed>|null the body's fields, or null when the body is not one JSON object */
-    public static function fields(string $body): ?array
+    /** The body itself is level 1. The parser stops there, so no check can go deeper. */
+    public const MAX_BODY_DEPTH = 100;
+
+    private function __construct(private mixed $value, private bool $outside, private ?string $refused = null)
+    {
+    }
+
+    /** @param array<string, mixed> $data what a reaction sends */
+    public static function of(array $data): self
+    {
+        return new self($data === [] ? new \stdClass() : $data, false);
+    }
+
+    /** @param array<string, mixed> $data what a webhook sends: judged like a request */
+    public static function outside(array $data): self
+    {
+        return new self($data === [] ? new \stdClass() : $data, true);
+    }
+
+    /** @throws InvalidInput for a body that is empty or not JSON */
+    public static function read(string $body): self
     {
         try {
-            $object = json_decode($body, false, 512, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
-            return null;
+            // the parser counts the values inside the innermost list as a level of their own
+            return new self(Json::decode($body, self::MAX_BODY_DEPTH + 1), true);
+        } catch (\JsonException $e) {
+            return match ($e->getCode()) {
+                JSON_ERROR_DEPTH => new self(null, true, sprintf('is nested deeper than %d levels', self::MAX_BODY_DEPTH)),
+                // a key that starts with NUL, which PHP objects cannot hold
+                JSON_ERROR_INVALID_PROPERTY_NAME => new self(null, true, 'holds a NUL character'),
+                default => throw Errors::invalidBody(),
+            };
         }
-        if (!$object instanceof \stdClass) {
-            return null;
-        }
-
-        return (array) json_decode($body, true, 512, JSON_THROW_ON_ERROR);
     }
 
     /**
-     * @param array<string, mixed> $data
-     * @param array<string, string|array{0: string, 1: mixed}> $types field name => JSON Schema type
-     * @return string|null the first field whose value has the wrong type; null and absent fields fall back to defaults
+     * @param array<string, mixed> $schema
+     * @return list<array{path: list<string|int>, message: string}> empty for an input the command can take
      */
-    public static function misfit(array $data, array $types): ?string
+    public function issues(array $schema): array
     {
-        return self::check($data, $types)[0] ?? null;
+        if ($this->refused !== null) {
+            return [['path' => ['data'], 'message' => $this->refused]];
+        }
+        $nul = [];
+        foreach (Json::isObject($this->value) ? (array) $this->value : [] as $name => $value) {
+            if (str_contains((string) $name, "\0") || self::holdsNul($value)) {
+                $nul[] = ['path' => ['data', (string) $name], 'message' => 'holds a NUL character'];
+            }
+        }
+
+        return $nul !== [] ? $nul : EventSchema::issues($this->value, $schema, ['data']);
     }
 
     /**
-     * The first value of the wrong type and the type it must have. An item or property is passed into the
-     * event as it is, so it must fit exactly what the event's readers take (EventSchema).
-     *
-     * @param array<string, string|array{0: string, 1: mixed}> $types
-     * @return array{0: string, 1: string}|null
+     * @param array<string, mixed> $schema
+     * @param Door $door what is asked of a sender from outside; a reaction passes on what is stored
+     * @return array<string, mixed> the fields, the defaults of the schema filled in
+     * @throws InvalidInput for an input the command cannot take
      */
-    public static function check(array $data, array $types): ?array
+    public function fields(array $schema = [], Door $door = new Door()): array
     {
-        foreach ($types as $field => $type) {
-            $value = $data[$field] ?? null;
-            [$kind, $inner] = is_array($type) ? $type : [$type, null];
-            if ($value !== null && !self::fits($value, $kind)) {
-                return [(string) $field, $kind];
-            }
-            if ($value !== null && $inner !== null && ($at = EventSchema::locate($value, $type, (string) $field)) !== null) {
-                return [$at[0], $at[1]];
+        if (($issues = $this->issues($schema)) !== []) {
+            throw Errors::invalidInput($issues);
+        }
+        $fields = $this->outside ? $door->judged((array) $this->value) : (array) $this->value;
+        foreach ($schema['properties'] ?? [] as $name => $property) {
+            if (!array_key_exists($name, $fields) && array_key_exists('default', $property)) {
+                $fields[$name] = $property['default'];
             }
         }
 
-        return null;
+        return $fields;
     }
 
-    /** @return array<string, mixed> the 400 answer in 0004's error shape */
-    public static function refusal(string $command, ?string $field = null, ?string $type = null): array
+    private static function holdsNul(mixed $value): bool
     {
-        $details = ['errorCode' => $field === null ? 'INVALID_BODY' : 'INVALID_INPUT', 'command' => $command];
-        if ($field !== null) {
-            $details['field'] = $field;
+        if (is_string($value)) {
+            return str_contains($value, "\0");
+        }
+        foreach (is_array($value) || $value instanceof \stdClass ? (array) $value : [] as $key => $inner) {
+            if (str_contains((string) $key, "\0") || self::holdsNul($inner)) {
+                return true;
+            }
         }
 
-        return [
-            'error' => 'INVALID_INPUT',
-            'message' => $field === null ? 'the body must be a JSON object' : sprintf('%s must be %s', $field, self::article($type ?? 'value')),
-            'details' => $details,
-        ];
-    }
-
-    private static function fits(mixed $value, string $type): bool
-    {
-        return match ($type) {
-            'string' => is_string($value),
-            'integer' => is_int($value) || (is_float($value) && floor($value) === $value && abs($value) < 2 ** 53),
-            'number' => is_int($value) || is_float($value),
-            'boolean' => is_bool($value),
-            'array' => is_array($value) && array_is_list($value),
-            'object' => is_array($value),
-            default => true,
-        };
-    }
-
-    private static function article(string $type): string
-    {
-        return (in_array($type[0] ?? '', ['a', 'e', 'i', 'o', 'u'], true) ? 'an ' : 'a ') . $type;
+        return false;
     }
 }

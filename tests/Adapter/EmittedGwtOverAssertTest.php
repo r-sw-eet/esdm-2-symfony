@@ -40,7 +40,7 @@ final class EmittedGwtOverAssertTest extends TestCase
         self::assertStringContainsString("\$events[0]->data['status']", $test);
         // ...and the undeclared field is left to the decider, never asserted against
         // a fabricated default (the over-assert bug would emit `'customerRef' => ''`).
-        self::assertStringNotContainsString('customerRef', $test);
+        self::assertStringNotContainsString("data['customerRef']", $test);
     }
 
     private static function model(): Model

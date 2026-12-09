@@ -6,7 +6,7 @@ namespace Esdm\Generator\Adapter\Symfony;
 
 use Esdm\Generator\Model\Field;
 
-/** Maps JSON-Schema types to PHP type hints, PHP literals and payload casts. */
+/** Maps JSON-Schema types to PHP type hints and PHP literals. */
 final class Types
 {
     public static function scalarPhpType(Field $field): string
@@ -27,28 +27,38 @@ final class Types
      */
     public static function nullablePhpType(Field $field): string
     {
-        $type = self::scalarPhpType($field);
-
-        return $type === 'mixed' ? 'mixed' : '?' . $type;
+        return match ($type = self::scalarPhpType($field)) {
+            'mixed' => 'mixed',
+            'float' => 'int|float|null',
+            default => '?' . $type,
+        };
     }
 
+    /** The default of the schema, else null: no type has a filler value. */
     public static function defaultLiteral(Field $field): string
     {
-        if (self::isJson($field)) {
-            // var_export() spreads an array over several lines, which no call site can splice
-            return $field->hasDefault ? self::phpLiteral($field->default) : '[]';
-        }
+        return $field->hasDefault ? self::phpLiteral($field->default) : 'null';
+    }
 
-        if ($field->hasDefault) {
-            return var_export($field->default, true);
-        }
-
+    /** What stands in for a value a stream of an older model lacks. */
+    public static function emptyLiteral(Field $field): string
+    {
         return match ($field->jsonType) {
             'string' => "''",
             'boolean' => 'false',
-            'integer' => '0',
-            'number' => '0.0',
+            'integer', 'number' => '0',
+            'array' => '[]',
+            'object' => '(object) []',
             default => 'null',
+        };
+    }
+
+    /** The type of a field in the doc comment of an array that holds it. */
+    public static function docType(Field $field): string
+    {
+        return match ($type = self::scalarPhpType($field)) {
+            'float' => 'int|float',
+            default => $type,
         };
     }
 
@@ -57,33 +67,19 @@ final class Types
         return in_array($field->jsonType, ['array', 'object'], true);
     }
 
-    /** Single-line PHP literal for a decoded JSON value. */
+    /** Single-line PHP literal for a decoded JSON value; one with an object is no constant expression. */
     public static function phpLiteral(mixed $value): string
     {
-        if (!is_array($value)) {
+        if (!is_array($value) && !$value instanceof \stdClass) {
             return var_export($value, true);
         }
-
-        $isList = array_is_list($value);
+        $isList = is_array($value) && array_is_list($value);
         $parts = [];
-        foreach ($value as $key => $item) {
+        foreach ((array) $value as $key => $item) {
             $parts[] = ($isList ? '' : var_export((string) $key, true) . ' => ') . self::phpLiteral($item);
         }
 
-        return '[' . implode(', ', $parts) . ']';
-    }
-
-    /** A cast of `$expr` (a payload lookup) to the field's PHP type, with fallback. */
-    public static function payloadCast(Field $field, string $expr): string
-    {
-        return match ($field->jsonType) {
-            'string' => '(string) (' . $expr . " ?? '')",
-            'boolean' => '(bool) (' . $expr . ' ?? false)',
-            'integer' => '(int) (' . $expr . ' ?? 0)',
-            'number' => '(float) (' . $expr . ' ?? 0.0)',
-            'array', 'object' => $expr . ' ?? []',
-            default => $expr . ' ?? null',
-        };
+        return (is_array($value) ? '' : '(object) ') . '[' . implode(', ', $parts) . ']';
     }
 
     public static function isBoolean(Field $field): bool

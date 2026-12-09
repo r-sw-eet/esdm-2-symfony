@@ -6,8 +6,8 @@ namespace App\Shared\EventStore;
 
 use App\Shared\ConcurrencyViolation;
 use App\Shared\IllegalTransition;
-use App\Shared\MalformedSubject;
 use App\Shared\InvalidId;
+use App\Shared\InvariantViolation;
 use App\Shared\SubjectNotPristine;
 use App\Shared\Subscription\Causation;
 use Symfony\Component\Uid\Uuid;
@@ -21,26 +21,26 @@ final class Write
     /** A write that lost its subject to another decides again on the newer state, this often. */
     public const ATTEMPTS = 3;
 
-    /** @param array<string, array<string, string|array{0: string, 1: mixed}>> $fields what each event type must fit to be read */
+    /** The same for a race on a boundary, where the losers of a busy one get their turn; not after the deadline. */
+    public const BOUNDARY_ATTEMPTS = 16;
+    private const BOUNDARY_PAUSE_MS = 25;
+    private const BOUNDARY_MAX_PAUSE_MS = 1000;
+    private const DEADLINE_MS = 20_000;
+
+    /** @param array<string, array<string, mixed>> $fields the JSON Schema each event type must fit to be read */
     public function __construct(private readonly EventStore $store, private readonly array $fields = EventTypes::FIELDS)
     {
     }
 
     /**
-     * A command that starts a subject. A replayed create, whose causation is already on the subject,
-     * is done instead of refused.
+     * A command that starts a subject. A replayed create, whose causation is already on the subject, is done
+     * instead of refused, also when its own first event is what breaks a rule now.
      *
-     * @param list<DomainEvent> $events
+     * @param \Closure(): list<DomainEvent> $decide
      */
-    public function create(string $subject, array $events, string $correlationId, ?string $causation): void
+    public function create(string $subject, \Closure $decide, string $correlationId, ?string $causation): void
     {
-        try {
-            $this->store->append($subject, $this->writable($events), $correlationId, EventStore::PRISTINE, [], null, $causation);
-        } catch (SubjectNotPristine $e) {
-            if ($causation === null || !$this->store->causedBy($subject, $causation)) {
-                throw $e;
-            }
-        }
+        $this->unlessReplayed($subject, $causation, fn () => $this->store->append($subject, $this->writable($decide()), $correlationId, EventStore::PRISTINE, null, null, $causation));
     }
 
     /**
@@ -49,7 +49,9 @@ final class Write
      */
     public function mutate(string $command, string $root, string $id, \Closure $fold, \Closure $decide, string $correlationId, ?string $causation): void
     {
-        self::assertSafeId($id);
+        if (!self::isSafeId($id)) {
+            throw new IllegalTransition($command, 'undefined');
+        }
         $subject = $root . '/' . $id;
         for ($attempt = 1; ; $attempt++) {
             [$state, $version, $done] = $this->loaded($subject, $fold, $causation);
@@ -62,7 +64,7 @@ final class Write
             }
             $events = $decide($state);
             try {
-                $this->store->append($subject, $this->writable($events), $correlationId, EventStore::POPULATED, [], $version, $causation);
+                $this->store->append($subject, $this->writable($events), $correlationId, EventStore::POPULATED, null, $version, $causation);
 
                 return;
             } catch (ConcurrencyViolation $e) {
@@ -80,50 +82,76 @@ final class Write
      *
      * @param \Closure(list<StoredEvent>): object $fold
      * @param \Closure(mixed): list<DomainEvent> $decide
-     * @param \Closure(list<DomainEvent>): list<BoundaryCondition> $conditions
-     * @param \Closure(): \Throwable $refuse the refusal once the boundary kept moving
+     * @param \Closure(list<DomainEvent>): ?BoundaryCondition $guard throws when a boundary refuses the events
      */
-    public function mutateChecked(string $command, string $root, string $id, \Closure $fold, \Closure $decide, \Closure $conditions, \Closure $refuse, string $correlationId, ?string $causation, bool $create = false): void
+    public function mutateChecked(string $command, string $root, string $id, \Closure $fold, \Closure $decide, \Closure $guard, string $correlationId, ?string $causation, bool $create = false): void
     {
-        self::assertSafeId($id);
+        if (!self::isSafeId($id)) {
+            throw $create ? new InvalidId() : new IllegalTransition($command, 'undefined');
+        }
         $subject = $root . '/' . $id;
-        try {
-            for ($attempt = 1; ; $attempt++) {
-                if ($create) {
-                    [$state, $version] = [$fold([]), null];
-                } else {
-                    [$state, $version, $done] = $this->loaded($subject, $fold, $causation);
-                    if ($done) {
-                        return;
-                    }
-                    if ($version === null) {
-                        throw new IllegalTransition($command, 'undefined');
-                    }
-                }
-                $events = $decide($state);
-                $checked = $conditions($events);
-                try {
-                    $this->store->append($subject, $this->writable($events), $correlationId, $create ? EventStore::PRISTINE : EventStore::POPULATED, $checked, $version, $causation);
+        $write = fn () => $this->checked($command, $subject, $fold, $decide, $guard, $correlationId, $causation, $create);
+        $create ? $this->unlessReplayed($subject, $causation, $write) : $write();
+    }
 
+    /**
+     * @param \Closure(list<StoredEvent>): object $fold
+     * @param \Closure(mixed): list<DomainEvent> $decide
+     * @param \Closure(list<DomainEvent>): ?BoundaryCondition $guard
+     */
+    private function checked(string $command, string $subject, \Closure $fold, \Closure $decide, \Closure $guard, string $correlationId, ?string $causation, bool $create): void
+    {
+        $end = hrtime(true) + self::DEADLINE_MS * 1_000_000;
+        for ($attempt = 1; ; $attempt++) {
+            if ($create) {
+                [$state, $version] = [$fold([]), null];
+            } else {
+                [$state, $version, $done] = $this->loaded($subject, $fold, $causation);
+                if ($done) {
                     return;
-                } catch (ConcurrencyViolation $e) {
-                    // a moved subject lost a race; an unmoved one means the boundary changed, which the next decision reads
-                    $moved = $this->loaded($subject, $fold, null)[1] !== $version;
-                    if ($create && $moved) {
-                        throw new SubjectNotPristine($subject, $e);
-                    }
-                    if ($attempt >= self::ATTEMPTS) {
-                        // a write that touched a boundary ends on it, moved subject or not (0007 §6)
-                        throw $checked === [] ? ConcurrencyViolation::lostRaces($command, $e->subject, self::ATTEMPTS, $e) : $refuse();
-                    }
-                    usleep(self::backoff($attempt) * 1000);
+                }
+                if ($version === null) {
+                    throw new IllegalTransition($command, 'undefined');
                 }
             }
-        } catch (SubjectNotPristine $e) {
-            if (!$create || $causation === null || !$this->store->causedBy($subject, $causation)) {
+            $events = $this->writable($decide($state));
+            $condition = $guard($events);
+            try {
+                $this->store->append($subject, $events, $correlationId, $create ? EventStore::PRISTINE : EventStore::POPULATED, $condition, $version, $causation);
+
+                return;
+            } catch (ConcurrencyViolation $e) {
+                // a moved subject lost a race; an unmoved one means the boundary changed, which the next decision reads
+                if ($create && $this->loaded($subject, $fold, null)[1] !== null) {
+                    throw new SubjectNotPristine($subject, $e);
+                }
+                if ($attempt >= ($condition === null ? self::ATTEMPTS : self::BOUNDARY_ATTEMPTS) || hrtime(true) > $end) {
+                    // a write that touched a boundary ends on it, moved subject or not (0007 section 6)
+                    throw $condition === null
+                        ? ConcurrencyViolation::lostRaces($command, $e->subject, $attempt, $e)
+                        : new InvariantViolation($command, $condition->boundary, null, $attempt);
+                }
+                usleep($condition === null ? self::backoff($attempt) * 1000 : self::boundaryPause($attempt));
+            }
+        }
+    }
+
+    /** A refused create whose causation is on the subject already took effect the first time. */
+    private function unlessReplayed(string $subject, ?string $causation, \Closure $write): void
+    {
+        try {
+            $write();
+        } catch (SubjectNotPristine | InvariantViolation $e) {
+            if ($causation === null || !$this->store->causedBy($subject, $causation)) {
                 throw $e;
             }
         }
+    }
+
+    /** Microseconds: a random part of a window that doubles with every attempt, so many writers of one instance spread out. */
+    private static function boundaryPause(int $attempt): int
+    {
+        return random_int(0, min(self::BOUNDARY_MAX_PAUSE_MS, self::BOUNDARY_PAUSE_MS * 2 ** ($attempt - 1)) * 1000);
     }
 
     /** The pause in milliseconds before deciding again, jittered so racing writers do not collide in lockstep. */
@@ -133,22 +161,23 @@ final class Write
     }
 
     /** The id alphabet of every target: the subject segment EventSourcingDB accepts (ASCII letters, digits, _ and -). */
-    public const SAFE_ID = '/^[A-Za-z0-9_-]+$/';
+    public const SAFE_ID = '/^[A-Za-z0-9_-]+$/D';
 
-    /** A caller-assigned identity of a create must be addressable later (400 INVALID_ID). */
-    public static function assertCallerId(string $id): void
+    public static function isSafeId(mixed $id): bool
     {
-        if (preg_match(self::SAFE_ID, $id) !== 1) {
-            throw new InvalidId($id);
-        }
+        return is_string($id) && preg_match(self::SAFE_ID, $id) === 1;
     }
 
-    /** An id may not hold a separator: it would address another subject below the aggregate's root. */
-    public static function assertSafeId(string $id): void
+    /** The id a caller gives a create, as the JSON value it sent, must be addressable later (400 INVALID_ID). */
+    public static function assertSafeId(mixed $id): string
     {
-        if (str_contains($id, '/')) {
-            throw new MalformedSubject($id);
-        }
+        return self::isSafeId($id) ? $id : throw new InvalidId();
+    }
+
+    /** The id a mutate reads by: one that is not safe names no aggregate, like the empty one. */
+    public static function subjectId(mixed $id): string
+    {
+        return self::isSafeId($id) ? $id : '';
     }
 
     /** A new id; for a command a reaction sent, the same id whenever that reaction is handed in again. */

@@ -34,7 +34,7 @@ final class KindsTest extends TestCase
             }
         }
         self::assertGreaterThan(50, $checked);
-        foreach (['StoredEvent', 'DomainEvent', 'BoundaryCondition', 'SlimCandidate'] as $record) {
+        foreach (['StoredEvent', 'DomainEvent', 'BoundaryCondition'] as $record) {
             self::assertContains($record, $records);
         }
     }

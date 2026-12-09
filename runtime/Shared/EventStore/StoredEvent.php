@@ -34,13 +34,14 @@ final readonly class StoredEvent
         if (!is_scalar($id) || preg_match('/^\d+$/', (string) $id) !== 1 || !is_string($subject) || $subject === '' || !is_string($type) || $type === '') {
             throw new UndecodableEvent(sprintf('event %s has no id, subject or type it can be read by', is_scalar($id) ? (string) $id : '?'));
         }
-        $data = $event['data'] ?? [];
-        if (!is_array($data)) {
+        $data = self::properties($event['data'] ?? new \stdClass());
+        if ($data === null) {
             throw new UndecodableEvent(sprintf('event %s (%s): its data is no object', $id, $type));
         }
         $wrapped = array_key_exists('payload', $data) && array_key_exists('nimbusMeta', $data);
-        $payload = $wrapped ? $data['payload'] : $data;
-        if (!is_array($payload) || ($wrapped && !is_array($data['nimbusMeta']))) {
+        $payload = $wrapped ? self::properties($data['payload']) : $data;
+        $meta = $wrapped ? self::properties($data['nimbusMeta']) : [];
+        if ($payload === null || $meta === null) {
             throw new UndecodableEvent(sprintf('event %s (%s): its payload is no object', $id, $type));
         }
         try {
@@ -54,9 +55,15 @@ final readonly class StoredEvent
             $subject,
             $type,
             $payload,
-            $wrapped ? (string) ($data['nimbusMeta']['correlationid'] ?? '') : '',
+            (string) ($meta['correlationid'] ?? ''),
             $time,
-            $wrapped ? (string) ($data['nimbusMeta']['causationid'] ?? '') : '',
+            (string) ($meta['causationid'] ?? ''),
         );
+    }
+
+    /** @return array<string, mixed>|null null for a value that is no object */
+    private static function properties(mixed $value): ?array
+    {
+        return Json::isObject($value) ? (array) $value : null;
     }
 }
