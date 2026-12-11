@@ -20,7 +20,7 @@ final class ClassifyVectorsTest extends TestCase
     use App\Shared\EventStore\StoreConnection;
     use App\Shared\Subscription\Failure;
     use MongoDB\Client;
-    $pg = $input['target'] === 'symfony';
+    $pg = $input['target'] === 'symfony-postgres';
     $caught = static function (Closure $call): Throwable {
         try {
             $call();

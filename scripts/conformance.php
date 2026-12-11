@@ -18,7 +18,7 @@ require_once __DIR__ . '/ConformanceRules.php';
 require_once __DIR__ . '/ConformanceParts.php';
 
 const TARGETS = [
-    'symfony' => ['target' => 'symfony-postgres', 'slug' => 'symfony', 'port' => 18120, 'mock' => 18124],
+    'symfony-postgres' => ['target' => 'symfony-postgres', 'slug' => 'symfony-postgres', 'port' => 18120, 'mock' => 18124],
     'symfony-esdb' => ['target' => 'symfony-eventsourcingdb', 'slug' => 'symfony-esdb', 'port' => 18121, 'mock' => 18125],
 ];
 const READY_TIMEOUT = 600;
@@ -326,7 +326,7 @@ foreach (TARGETS as $tname => $tcfg) {
             say("$tname: FAIL checkpoint $name does not meet the scenario's expectation");
         }
 
-        if ($record && $tname === 'symfony') {
+        if ($record && $tname === 'symfony-postgres') {
             file_put_contents($goldenPath, $mine . "\n");
             say("$tname: golden RECORDED -> $goldenPath");
             continue;

@@ -11,7 +11,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 BENCH="${ESDM_BENCH:-$REPO/../esdm-bench}"
-TARGETS=(symfony symfony-esdb)
+TARGETS=(symfony-postgres symfony-esdb)
 APPS=("$@")
 [ ${#APPS[@]} -gt 0 ] || APPS=(todo directory search library external-systems)
 fail=0

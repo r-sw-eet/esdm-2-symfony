@@ -27,7 +27,7 @@ event-sourced applications. The proposals and shared contracts live in
 | [esdm-2-rust](https://github.com/r-sw-eet/esdm-2-rust)        | Rust              | axum                                       |
 | [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions) | —                 | ESDM family proposals and shared contracts |
 
-Version: v0.2.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green)
+Version: v0.3.1 (blueprint 0.3.1: every target slug names its event store)
 
 ## Related projects
 
@@ -199,14 +199,14 @@ Both targets follow the ESDM family runtime contract that esdm-2-nimbus sets:
 
 This codegen ships two targets:
 
-| Target                        | Stack                                                                                                                                                                                                                                                                         | Output slug              |
-|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------|
-| `symfony-patchlevel-postgres` | Symfony 7 + PostgreSQL (event store, hash-chained) + MongoDB (read models)                                                                                                                                                                      | `generated/symfony`      |
-| `symfony-eventsourcingdb`     | Symfony 7 + EventSourcingDB (event store) + MongoDB (read models); wire-compatible with the esdm-2-nimbus targets — subject `/<aggregate>/<id>`, type `domain.aggregate.event-name`, `{ payload, nimbusMeta }` data envelope — so a store is interchangeable between codegens | `generated/symfony-esdb` |
+| Target                        | Stack                                                                                                                                                                                                                                                                         | Output slug                  |
+|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------|
+| `symfony-postgres`            | Symfony 7 + PostgreSQL (event store, hash-chained) + MongoDB (read models)                                                                                                                                                                      | `generated/symfony-postgres` |
+| `symfony-eventsourcingdb`     | Symfony 7 + EventSourcingDB (event store) + MongoDB (read models); wire-compatible with the esdm-2-nimbus targets (subject `/<aggregate>/<id>`, type `domain.aggregate.event-name`, `{ payload, nimbusMeta }` data envelope), so a store is interchangeable between codegens | `generated/symfony-esdb`     |
 
 Every target — across codegens — emits the same HTTP contract (`POST /<context>/<command>`,
 `GET /<context>/<query>`), so a client can't tell which backend is behind it. Each target writes
-into its own subdirectory — `generated/<stack>/` (e.g. `generated/symfony`) — so multiple stacks
+into its own subdirectory, `generated/<stack>/` (e.g. `generated/symfony-postgres`), so multiple stacks
 never collide.
 
 New PHP targets (other frameworks, databases, or event stores) plug in by implementing
@@ -284,7 +284,7 @@ bpmn-2-esdm examples/orders                                # authoring/order.bpm
 docker compose run --rm codegen generate examples/orders    # ESDM → runnable project
 
 # 2. run it: PostgreSQL + write/query API + async projection worker
-cd examples/orders/generated/symfony && docker compose up -d --build
+cd examples/orders/generated/symfony-postgres && docker compose up -d --build
 
 # 3. drive the lifecycle (each command is event-sourced; read side is an async projection)
 curl -s -XPOST localhost:8080/orders/place-order -d '{"customerName":"Acme","total":100}'
@@ -296,7 +296,7 @@ curl -s -XPOST localhost:8080/orders/place-order -d '{"customerName":"Acme","tot
 
 ```sh
 docker compose run --rm codegen generate examples/todo
-cd examples/todo/generated/symfony && docker compose up -d --build
+cd examples/todo/generated/symfony-postgres && docker compose up -d --build
 curl -s -XPOST localhost:8080/tasks/add-task -d '{"title":"Buy milk"}'   # write side (event sourced)
 curl -s localhost:8080/tasks/list-tasks                                  # read side (projection)
 docker compose run --rm --no-deps api sh -c 'composer install -q && vendor/bin/phpunit'  # GWT scenarios as tests

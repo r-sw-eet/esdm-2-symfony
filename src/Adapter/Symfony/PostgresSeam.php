@@ -19,7 +19,7 @@ final class PostgresSeam implements StoreSeam
 
     public function slug(): string
     {
-        return 'symfony';
+        return 'symfony-postgres';
     }
 
     public function runtimeDirectory(): string

@@ -260,7 +260,7 @@ final class OperationsTest extends LiveTestCase
     /** @return array<string, array{0: string, 1: int}> */
     public static function largePages(): array
     {
-        return ['symfony, 20 MiB' => [App::POSTGRES, 5], 'symfony-esdb, 20 MiB' => [App::ESDB, 5]];
+        return ['symfony-postgres, 20 MiB' => [App::POSTGRES, 5], 'symfony-esdb, 20 MiB' => [App::ESDB, 5]];
     }
 
     // blueprint-test: R11-25.page-of-large-rows-answers

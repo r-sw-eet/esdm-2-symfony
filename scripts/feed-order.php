@@ -20,7 +20,7 @@ const HOLD_SECONDS = 3;
 
 $repo = dirname(__DIR__);
 $app = "$repo/.c4work/feed-order";
-$stack = "$app/generated/symfony";
+$stack = "$app/generated/symfony-postgres";
 $compose = 'docker compose -p ' . PROJECT . ' -f ' . escapeshellarg("$stack/compose.yaml");
 $keep = in_array('--keep', $argv, true);
 

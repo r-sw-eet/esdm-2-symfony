@@ -6,7 +6,7 @@ namespace Esdm\Generator\Support;
 
 final class Version
 {
-    public const BLUEPRINT = '0.3.0';
+    public const BLUEPRINT = '0.3.1';
 
     private static ?string $generator = null;
 

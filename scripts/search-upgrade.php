@@ -8,7 +8,7 @@ declare(strict_types=1);
  * word indexes), boots the worker again with writes going on, and checks that the search finds every row
  * and the vocabulary has exactly the words of the rows. A second boot must change nothing.
  *
- * Usage: php scripts/search-upgrade.php [--only=symfony|symfony-esdb] [--keep]   (exit 0 = PASS)
+ * Usage: php scripts/search-upgrade.php [--only=symfony-postgres|symfony-esdb] [--keep]   (exit 0 = PASS)
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -17,7 +17,7 @@ require_once __DIR__ . '/ConformanceParts.php';
 use Esdm\Generator\Conformance\ConformanceParts;
 
 const TARGETS = [
-    'symfony' => ['target' => 'symfony-postgres', 'slug' => 'symfony', 'port' => 18127, 'worker' => 'worker'],
+    'symfony-postgres' => ['target' => 'symfony-postgres', 'slug' => 'symfony-postgres', 'port' => 18127, 'worker' => 'worker'],
     'symfony-esdb' => ['target' => 'symfony-eventsourcingdb', 'slug' => 'symfony-esdb', 'port' => 18128, 'worker' => 'worker'],
 ];
 const PROBE = 'upgradeprobe';

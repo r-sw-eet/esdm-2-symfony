@@ -35,10 +35,10 @@ for app in "${FAMILY[@]}"; do
     apps+=("examples/$app/")
 done
 
-# Every app is generated with its esdmgen.yaml default target (slug `symfony`)
+# Every app is generated with its esdmgen.yaml default target (slug `symfony-postgres`)
 # plus every additional registry target, keyed here by output slug.
 declare -A TARGETS=(
-    [symfony]=""                              # esdmgen.yaml's own `target:`
+    [symfony-postgres]=""                     # esdmgen.yaml's own `target:`
     [symfony-esdb]="symfony-eventsourcingdb"  # forced via --target
 )
 

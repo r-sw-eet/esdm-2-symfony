@@ -7,7 +7,7 @@ is the one for PostgreSQL. The models are codegen-neutral — keep them in sync 
 the equivalent apps in any other ESDM codegen.
 
 Generate an app's runnable Symfony output for PostgreSQL into
-its own **gitignored** `generated/symfony/` subdir:
+its own **gitignored** `generated/symfony-postgres/` subdir:
 
 ```sh
 # dockerized generator — recommended (local PHP lacks pdo_pgsql)
@@ -23,7 +23,7 @@ Apps authored as BPMN (`authoring/`) are mapped to `model/` with
 Or generate every app at once with the batch driver:
 
 ```sh
-composer examples            # generate all → examples/<app>/generated/symfony/
+composer examples            # generate all: examples/<app>/generated/{symfony-postgres,symfony-esdb}/
 composer smoke               # smoke gate: temp dir, fail loudly, write nothing
 scripts/examples.sh [--check]  # same, without composer
 ```
@@ -31,7 +31,7 @@ scripts/examples.sh [--check]  # same, without composer
 Run a generated app — it brings its own PostgreSQL + api + worker stack:
 
 ```sh
-cd examples/todo/generated/symfony && docker compose up -d --build
+cd examples/todo/generated/symfony-postgres && docker compose up -d --build
 ```
 
 `generated/` is disposable — never edit it by hand; change the model and regenerate.

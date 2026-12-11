@@ -17,7 +17,7 @@ use Esdm\Generator\Rules\WiringFiles;
  */
 final class App
 {
-    public const POSTGRES = 'symfony';
+    public const POSTGRES = 'symfony-postgres';
     public const ESDB = 'symfony-esdb';
     public const TARGETS = [self::POSTGRES, self::ESDB];
 

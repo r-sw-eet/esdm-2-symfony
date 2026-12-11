@@ -38,11 +38,23 @@ final class AdapterRegistry
     public function get(string $name): Adapter
     {
         return $this->adapters[$this->aliases[$name] ?? $name]
+            ?? $this->bySlug($name)
             ?? throw new \RuntimeException(sprintf(
                 'Unknown target "%s". Available: %s.',
                 $name,
                 implode(', ', array_keys($this->adapters)),
             ));
+    }
+
+    private function bySlug(string $slug): ?Adapter
+    {
+        foreach ($this->adapters as $adapter) {
+            if ($adapter->slug() === $slug) {
+                return $adapter;
+            }
+        }
+
+        return null;
     }
 
     /** @return list<Adapter> */

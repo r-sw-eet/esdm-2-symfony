@@ -202,7 +202,7 @@ final class Modules
             'generator' => 'esdm-2-symfony',
             'generatorVersion' => Version::generator(),
             'blueprint' => Version::BLUEPRINT,
-            'target' => $seam->name(),
+            'target' => $seam->slug(),
             'language' => 'php',
             'eventStore' => $postgres ? 'postgresql' : 'eventsourcingdb',
             'readStore' => 'mongodb',

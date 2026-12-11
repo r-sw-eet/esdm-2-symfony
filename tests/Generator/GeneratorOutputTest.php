@@ -125,6 +125,23 @@ final class GeneratorOutputTest extends TestCase
         }
     }
 
+    // blueprint-test: R7-19.slug-names-the-store
+    public function testEverySlugNamesTheGeneratorAndItsStoreAndIsWhereTheTargetWrites(): void
+    {
+        [$code, $said] = self::main('targets', '--json');
+        self::assertSame(0, $code, $said);
+        $slugs = array_column(self::json($said), 'slug');
+        self::assertCount(count(App::TARGETS), array_unique($slugs));
+        foreach ($slugs as $slug) {
+            $out = $this->folder();
+            [$code, $said] = self::main('generate', self::example('todo'), '--out', $out, '--target', $slug, '--skip-lint');
+            self::assertSame(0, $code, $said);
+            self::assertSame([$slug], array_values(array_diff(scandir($out) ?: [], ['.', '..'])));
+            $store = self::json((string) file_get_contents("$out/$slug/modules.json"))['eventStore'];
+            self::assertSame('symfony-' . ['eventsourcingdb' => 'esdb', 'postgresql' => 'postgres'][$store], $slug);
+        }
+    }
+
     // blueprint-test: R7-1.unknown-lifecycle-is-refused
     public function testALifecycleNobodyKnowsIsRefusedAndNothingIsWritten(): void
     {
